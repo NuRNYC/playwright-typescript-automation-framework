@@ -1,22 +1,34 @@
 name: README health dry run
 
-# Read-only README health refresh dry run (ADR-0013 C5C). Manual dispatch
-# only, from `main`; every execution is a forced dry run and there is no
-# publish job. It evaluates ONE recorded run attempt of `tests.yml` with the
-# existing entry point (`scripts/readme-health-dry-run.ts`) and reports the
-# decision. It never writes the README, a branch, a pull request, a release
-# or a repository setting, and it is not a required check.
+# Read-only README health refresh dry run (ADR-0013 C5C, C5D). Every
+# execution is a forced dry run and there is no publish job. It evaluates ONE
+# run attempt of `tests.yml` with the existing entry point
+# (`scripts/readme-health-dry-run.ts`) and reports the decision. It never
+# writes the README, a branch, a pull request, a release or a repository
+# setting, and it is not a required check.
+#
+# Two triggers:
+#   workflow_dispatch  manual, from `main`, with an explicit run id and attempt
+#   workflow_run       automatic, when a `Playwright UI Tests` run on `main`
+#                      completes; the completed event's exact run id and
+#                      attempt are evaluated (a superseded attempt is a skip)
+# Only `Playwright UI Tests` can trigger this workflow, and this workflow
+# triggers nothing, so it cannot trigger itself.
 on:
   workflow_dispatch:
     inputs:
       run_id:
-        description: 'Workflow run id of a tests.yml run (validated by the dry-run script)'
+        description: 'Workflow run id of a tests.yml run (validated before use)'
         required: true
         type: string
       run_attempt:
-        description: 'Run attempt (validated by the dry-run script)'
+        description: 'Run attempt (validated before use)'
         required: true
         type: string
+  workflow_run:
+    workflows: ['Playwright UI Tests']
+    types: [completed]
+    branches: [main]
 
 # Read-only token: Actions read (run, jobs and artifact metadata and
 # downloads) and Contents read (branch tip and comparisons). Nothing else.
@@ -24,23 +36,31 @@ permissions:
   actions: read
   contents: read
 
-# One dry run at a time; a queued run is never cancelled mid-evaluation.
+# One group per trigger and evaluated run id. GitHub keeps at most one running
+# and one pending run per group, and a newer pending run replaces an older
+# pending one; a running dry run is never cancelled. A dropped duplicate only
+# loses a dry-run report; nothing is published in this phase.
 concurrency:
-  group: readme-health-dry-run
+  group: readme-health-dry-run-${{ github.event_name }}-${{ github.event.workflow_run.id || inputs.run_id }}
   cancel-in-progress: false
 
 jobs:
   dry-run:
-    # Trusted code only: the default branch, dispatched manually.
-    if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' }}
+    # Trusted code only: the workflow file and checkout come from `main` for
+    # both triggers. Upstream filtering happens in the source step below.
+    if: ${{ github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_run') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       actions: read
       contents: read
     steps:
-      # Pinned to the exact `main` commit this workflow was dispatched from.
-      # No code from the evaluated run or from any artifact is checked out.
+      # The trusted execution commit is `github.sha` for both triggers, and it
+      # is NOT the evaluated source: for workflow_dispatch it is the `main`
+      # commit the run was dispatched from; for workflow_run it is the latest
+      # `main` commit when the event was processed (GitHub's definition), and
+      # is unrelated to the completed run's own head commit. No code from the
+      # evaluated run or from any artifact is checked out.
       - name: Check out trusted main
         uses: actions/checkout@v7
         timeout-minutes: 3
@@ -68,18 +88,32 @@ jobs:
         with:
           node-version-file: '.nvmrc'
 
-      # Inputs reach the script only through the environment and are validated
-      # by `parseDryRunArgs`; nothing is interpolated into the command. The job
-      # token is mapped to the script's single documented credential variable
-      # for this step only (CLAUDE.md, ADR-0013 section 7). The report is
+      # Selects the run attempt from the event payload FILE (never from
+      # interpolated payload text): dispatch inputs, or the completed event's
+      # exact run id and attempt after rejecting non-push, non-main, foreign
+      # repository, foreign head repository and wrong-workflow upstream runs.
+      # Only fixed keys with validated values reach the step outputs.
+      - id: source
+        name: Select the evaluated run
+        timeout-minutes: 1
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON scripts/readme-health-dry-run-source.ts "$EVENT_NAME" "$GITHUB_EVENT_PATH" "$GITHUB_OUTPUT"
+
+      # The selected identity reaches the script only through the environment
+      # and is validated again by `parseDryRunArgs`; the script re-validates
+      # the source through the API before any artifact request. The job token
+      # is mapped to the script's single documented credential variable for
+      # this step only (CLAUDE.md, ADR-0013 sections 7 and 8). The report is
       # written outside the workspace.
       - id: evaluate
         name: Evaluate (dry run)
+        if: ${{ steps.source.outputs.eligible == 'true' }}
         timeout-minutes: 5
         env:
           QUALITY_VERDICT_GITHUB_TOKEN: ${{ github.token }}
-          RUN_ID: ${{ inputs.run_id }}
-          RUN_ATTEMPT: ${{ inputs.run_attempt }}
+          RUN_ID: ${{ steps.source.outputs.run_id }}
+          RUN_ATTEMPT: ${{ steps.source.outputs.run_attempt }}
         run: |
           set -euo pipefail
           out="$RUNNER_TEMP/readme-health-dry-run"
@@ -96,13 +130,24 @@ jobs:
         if: ${{ !cancelled() }}
         timeout-minutes: 1
         env:
+          TRIGGER: ${{ github.event_name }}
+          TRUSTED_SHA: ${{ github.sha }}
+          SOURCE: ${{ steps.source.outcome }}
+          ELIGIBLE: ${{ steps.source.outputs.eligible }}
+          REJECTION: ${{ steps.source.outputs.reason }}
           EVALUATE: ${{ steps.evaluate.outcome }}
         run: |
           report="$RUNNER_TEMP/readme-health-dry-run/report.json"
+          {
+            echo "Trigger: \`${TRIGGER}\`; trusted execution commit: \`${TRUSTED_SHA}\` (not the evaluated source)."
+            echo
+          } >> "$GITHUB_STEP_SUMMARY"
           if [ "$EVALUATE" = success ] && [ -f "$report" ]; then
             node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON scripts/readme-health-dry-run-summary.ts "$report" >> "$GITHUB_STEP_SUMMARY"
+          elif [ "$SOURCE" = success ] && [ "$ELIGIBLE" = false ] && [[ "$REJECTION" =~ ^[a-z-]{1,64}$ ]]; then
+            echo "README health dry run: the triggering run was rejected before any API call or artifact request (reason: \`${REJECTION}\`). Dry run only; nothing was written." >> "$GITHUB_STEP_SUMMARY"
           else
-            echo "README health dry run: no report was produced (evaluate outcome: ${EVALUATE:-missing}). Dry run only; nothing was written." >> "$GITHUB_STEP_SUMMARY"
+            echo "README health dry run: no report was produced (source outcome: ${SOURCE:-missing}; evaluate outcome: ${EVALUATE:-missing}). Dry run only; nothing was written." >> "$GITHUB_STEP_SUMMARY"
           fi
 
       # The aggregate JSON report only: no archives, verifier bundle, logs or

@@ -53,7 +53,8 @@ job summary and artifact (docs/adr/0012-readme-test-automation-health.md).
   - `scripts/readme-health-dry-run.ts` (ADR-0013 C5B) reads only
     `QUALITY_VERDICT_GITHUB_TOKEN`, for a read-only README health dry run; it
     performs no repository write. Locally the operator supplies it; in
-    `.github/workflows/readme-health-dry-run.yml` (ADR-0013 C5C) only the
+    `.github/workflows/readme-health-dry-run.yml` (ADR-0013 C5C, C5D; manual
+    dispatch and `workflow_run`) only the
     evaluate step maps the job's read-only `github.token` (`actions: read`,
     `contents: read`) to it. No stored secret is used.
 

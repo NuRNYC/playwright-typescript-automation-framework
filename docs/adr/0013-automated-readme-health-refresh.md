@@ -12,8 +12,13 @@
   PR #56. One C5B check remains **outstanding**: running the entry command
   in an authenticated **local session** against a live run. Authenticated
   **CI** execution (the first C5C post-merge dispatch) is a separate check;
-  neither substitutes for the other. Phase C5C (section 7: a dispatch-only,
-  read-only dry-run workflow) is implemented and pending review.
+  neither substitutes for the other. The maintainer accepted the implemented
+  Phase C5C scope — section 7 (the dispatch-only, read-only dry-run
+  workflow) — through PR #57; its four post-merge dispatch checks are
+  recorded there. Phase C5D (section 8: the automatic `workflow_run` trigger
+  of the same read-only dry run) is implemented and pending review. The
+  visual display of job summaries and the authenticated local-session check
+  remain unverified.
 - **Date:** 2026-11-28
 - **Scope:** How the README "Test Automation Health" snapshot defined by
   [ADR-0012](0012-readme-test-automation-health.md) may later be refreshed
@@ -408,7 +413,7 @@ it.
 run, and the workflow, credential and publication choices (sections 3–5),
 which remain proposed and not approved.
 
-### 7. C5C: read-only dry-run workflow bootstrap (implemented, pending review)
+### 7. C5C: read-only dry-run workflow bootstrap (implemented, accepted)
 
 `.github/workflows/readme-health-dry-run.yml` registers the dry run on the
 default branch so it can later be dispatched remotely. It changes nothing
@@ -416,7 +421,7 @@ in `tests.yml`, the Gate or the required check.
 
 - **Trigger:** `workflow_dispatch` only, with `run_id` and `run_attempt`
   string inputs; the dry-run script validates them (`parseDryRunArgs`). No
-  `workflow_run`, `push`, `pull_request` or schedule trigger.
+  `workflow_run`, `push`, `pull_request` or schedule trigger. (C5D later adds `workflow_run`; see section 8.)
 - **Trusted execution:** the job runs only when the event is
   `workflow_dispatch` and the ref is `refs/heads/main`; it checks out
   exactly `github.sha` (the `main` commit it was dispatched from) with
@@ -464,7 +469,85 @@ replace the **authenticated local-session** check that C5B leaves
 outstanding, which runs the same entry command with an operator-supplied
 token.
 
-Publication, its credentials and `workflow_run` remain **not approved**.
+**Observed post-merge dispatch checks (2026-11-28, `main` `44de40f`, PR #57
+merge).** Each was dispatched manually from `main`; reports were downloaded
+read-only to a private directory outside the repository and the vault.
+
+| Check                   | Input                                                 | Observed                                                                                                                                                                                                                                                                                                                                                                                                  |
+| ----------------------- | ----------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Eligible production run | run 46175243257, attempt 1                            | [46175625405](https://github.com/NuRNYC/playwright-typescript-automation-framework/actions/runs/46175625405): every step succeeded; `refresh` (`test-affecting-change-since-snapshot`), metrics `unavailable` (`readme-metrics-digest-absent`); candidate identity matched the dispatched run and its commit `44de40f`; a 57-line proposal pinned to it; aggregate `readme-health-dry-run-1` (1785 bytes) |
+| Pull request run        | run 46174454906, attempt 1                            | [46175690267](https://github.com/NuRNYC/playwright-typescript-automation-framework/actions/runs/46175690267): `skip` (`not-push-event`, `not-main-branch`), no proposal. The absence of artifact requests is established by unit tests, not observed in the log                                                                                                                                           |
+| Invalid arguments       | `run_id=abc`                                          | [46175749676](https://github.com/NuRNYC/playwright-typescript-automation-framework/actions/runs/46175749676): evaluate step failed with `usage` (exit 2), fallback summary step succeeded, upload skipped, no artifact                                                                                                                                                                                    |
+| Missing evidence        | run 46038081078 (pre-C3, no unit or health artifacts) | [46175820232](https://github.com/NuRNYC/playwright-typescript-automation-framework/actions/runs/46175820232): `skip` (`unit-evidence-unavailable`, `health-bundle-unavailable`; diagnostics `unit-artifact-missing`, `health-artifact-missing`), no proposal                                                                                                                                              |
+
+The authenticated **CI** check is therefore done. Not verified: the visual
+display of the job summaries (not exposed by the API, and no browser was
+used) and the authenticated **local-session** check.
+
+Publication and its credentials remain **not approved**.
+
+### 8. C5D: automatic `workflow_run` dry run (implemented, pending review)
+
+The same read-only workflow gains a second trigger; there is still no
+publish job, write permission, stored credential or setting change.
+
+- **Trigger:** `workflow_run` for workflow `Playwright UI Tests`, type
+  `completed`, branch filter `main`, alongside the unchanged
+  `workflow_dispatch`. Only that workflow can trigger evaluation, and this
+  workflow triggers nothing, so it cannot trigger itself.
+- **Source selection before any request:** a new step runs
+  `scripts/readme-health-dry-run-source.ts` with the event name and the
+  event payload **file** (`$GITHUB_EVENT_PATH`) as arguments; payload text is
+  never interpolated into the workflow. `selectDryRunSource`
+  (`src/reporting/dry-run-source.ts`) accepts, for `workflow_run`, only a
+  `completed` action of a completed `push` run on `main` whose repository id
+  and name, head repository id and name, workflow id and path equal the ADR-0010 trust
+  policy (imported, not copied), and returns the completed event's **exact**
+  run id and attempt. Otherwise it returns a fixed rejection
+  (`upstream-not-push`, `upstream-not-main`, `upstream-foreign-repository`,
+  `upstream-foreign-head-repository`, `upstream-wrong-workflow`,
+  `upstream-not-completed`, `upstream-identity-invalid`, `payload-invalid`,
+  `unsupported-event`). For `workflow_dispatch` it validates the inputs
+  (`dispatch-inputs-invalid`). Only fixed keys with validated integers or
+  fixed codes are written to the step outputs; a rejected source skips the
+  evaluate step and the summary states the rejection code. Failed and
+  cancelled upstream completions are still evaluated, so their decisions
+  carry explicit reasons.
+- **Exact attempt:** the evaluated attempt is the completed event's. The
+  entry point re-reads the run's newest attempt through the API; if a re-run
+  has superseded it, the decision is `skip` (`attempt-superseded`). The
+  attempt is never switched.
+- **API re-validation:** unchanged from section 6 — the entry point checks
+  repository, workflow, event, branch, head repository, status, newest
+  attempt and completion time through the API before any artifact request;
+  the payload is never the authority.
+- **Evaluated SHA versus trusted SHA:** the evaluated source is the
+  candidate's `head_sha`, read from the API and reported as
+  `candidate.sourceSha`. The trusted execution commit is `github.sha`, which
+  differs by trigger: for `workflow_dispatch` it is the `main` commit the run
+  was dispatched from; for `workflow_run` it is the latest `main` commit when
+  the event was processed, unrelated to the completed run's head. In both
+  cases the job requires `github.ref == refs/heads/main`, checks out exactly
+  `github.sha` without persisted credentials and confirms `HEAD`; the summary
+  names the trusted commit separately from the evaluated source.
+- **Concurrency:** group
+  `readme-health-dry-run-<event>-<evaluated run id>` without
+  `cancel-in-progress`. GitHub allows one running and one pending run per
+  group, and a newer pending run replaces an older pending one, so it is
+  **not** an unlimited queue: a duplicate evaluation of the same run can be
+  dropped. Different runs use different groups. A dropped evaluation only
+  loses a dry-run report; nothing is published in this phase.
+- **Behaviour change for dispatch:** invalid dispatch inputs are now
+  rejected by the source step (`dispatch-inputs-invalid`, job succeeds with
+  a rejection summary and no report) instead of failing the evaluate step
+  with `usage` as observed in C5C.
+
+Proposed post-merge checks (each separately authorized): one automatic
+evaluation triggered by a production push completion on `main` (decision,
+report and identities as in check 1 of section 7), and one manual dispatch
+showing that `workflow_dispatch` still works.
+
+Publication, its credentials and a publish job remain **not approved**.
 
 ## Consequences
 
