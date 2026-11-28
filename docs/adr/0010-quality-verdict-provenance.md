@@ -255,8 +255,9 @@ build or sent to the browser. The CI workflow's token permissions do not
 change.
 
 > **Amended on 2026-11-28 (ADR-0013 C5C).** The transport and reconciler may
-> also run, read-only, inside the separate dispatch-only README health dry-run
-> workflow (`readme-health-dry-run.yml`), using that job's temporary token
+> also run, read-only, inside the separate README health dry-run workflow
+> (`readme-health-dry-run.yml`; manual dispatch since C5C and `workflow_run`
+> since ADR-0013 C5D), using that job's temporary token
 > with `actions: read` and `contents: read` only. The verification contract
 > above is unchanged: the same trust policy, identity contract, digest check,
 > redirect rules and precedence apply, nothing is written to GitHub, and no
