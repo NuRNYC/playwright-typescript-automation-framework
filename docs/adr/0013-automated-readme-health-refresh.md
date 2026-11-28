@@ -17,11 +17,12 @@
   workflow) — through PR #57; its four post-merge dispatch checks are
   recorded there. The maintainer accepted the implemented Phase C5D scope —
   section 8 (the automatic `workflow_run` trigger of the same read-only dry
-  run) — through PR #58; its production checks are recorded there. Phase
-  C5E-1 (section 9: the pure publication planner) is implemented and pending
-  review; publication credentials, the publication workflow and live writes
-  remain proposed. The visual display of job summaries and the authenticated
-  local-session check remain unverified.
+  run) — through PR #58; its production checks are recorded there. The
+  maintainer accepted the implemented Phase C5E-1 scope — section 9, the
+  pure publication planner only — through PR #60. Live branch ownership,
+  credentials, the write transport, workflow publication and activation
+  remain unresolved or proposed and are not approved. The visual display of
+  job summaries and the authenticated local-session check remain unverified.
 - **Date:** 2026-11-28
 - **Scope:** How the README "Test Automation Health" snapshot defined by
   [ADR-0012](0012-readme-test-automation-health.md) may later be refreshed
@@ -564,7 +565,7 @@ authenticated local-session check.
 
 Publication, its credentials and a publish job remain **not approved**.
 
-### 9. C5E-1: pure publication planner (implemented, pending review)
+### 9. C5E-1: pure publication planner (implemented, accepted — planner only)
 
 `src/reporting/readme-publication.ts` (`planPublication`) decides, from a
 **fresh** refresh decision and a snapshot of live repository state supplied
@@ -660,8 +661,11 @@ credential, environment reader or setting change in C5E-1.
   Recovery is a manual dispatch of the dry run against the latest eligible
   production run; the planner's idempotent cases then converge.
 
-Publication credentials, the publication workflow and every live write
-remain **proposed and not approved**.
+**Acceptance (2026-11-28, PR #60).** The maintainer accepted the pure
+planner only. Still **unresolved or proposed, not approved:** the live
+ownership mechanism, the publication credential, the write transport, the
+publication workflow job and its activation. No publishing capability or
+write permission exists in any workflow.
 
 ## Consequences
 
