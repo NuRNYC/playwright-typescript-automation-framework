@@ -1,6 +1,9 @@
 # Playwright + TypeScript Automation Framework
 
-[![Playwright UI Tests](https://github.com/NuRNYC/playwright-typescript-automation-framework/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/NuRNYC/playwright-typescript-automation-framework/actions/workflows/tests.yml)
+[![Playwright UI Tests](https://github.com/NuRNYC/playwright-typescript-automation-framework/actions/workflows/tests.yml/badge.svg?branch=main&event=push)](https://github.com/NuRNYC/playwright-typescript-automation-framework/actions/workflows/tests.yml)
+[![Playwright](https://img.shields.io/badge/Playwright-2EAD33?logo=playwright&logoColor=white)](https://playwright.dev/)
+[![TypeScript](https://img.shields.io/badge/TypeScript-3178C6?logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
+[![Configured browsers: Chromium, Firefox, WebKit](https://img.shields.io/badge/configured%20browsers-Chromium%20%7C%20Firefox%20%7C%20WebKit-lightgrey)](https://playwright.dev/docs/browsers)
 
 A **public, independently authored demonstration framework** showcasing maintainable UI test automation and practical SDET patterns. It uses the public [Sauce Demo](https://www.saucedemo.com/) sample site; it does **not** contain employer code.
 
