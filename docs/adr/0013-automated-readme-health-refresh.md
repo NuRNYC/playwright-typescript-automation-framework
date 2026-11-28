@@ -26,9 +26,12 @@
   For Phase C5E-2 the maintainer chose credential option A, the workflow
   `GITHUB_TOKEN` (section 4 note). Section 10 — the publication executor and
   its GitHub transport, implemented with publication **disabled** and wired
-  into no workflow or script — is **pending maintainer review**. The entry
-  script, the publish job, its write permissions, the repository-setting
-  change and every activation step remain **pending** and not approved.
+  into no workflow or script — was accepted by the maintainer through PR
+  #61 on 2026-11-28, for the disabled executor and transport only.
+  Publication wiring (the entry script and the publish job), write
+  permissions, the repository-setting change, live validation, maintenance
+  support for PRs behind `main`, and every activation step remain
+  **pending** and not approved.
 - **Date:** 2026-11-28
 - **Scope:** How the README "Test Automation Health" snapshot defined by
   [ADR-0012](0012-readme-test-automation-health.md) may later be refreshed
@@ -678,7 +681,7 @@ ownership mechanism, the publication credential, the write transport, the
 publication workflow job and its activation. No publishing capability or
 write permission exists in any workflow.
 
-### 10. C5E-2: publication executor and transport, disabled (implemented, pending review)
+### 10. C5E-2: publication executor and transport, disabled (implemented, accepted — disabled executor and transport only)
 
 **Credential: option A, the workflow `GITHUB_TOKEN`** (maintainer decision,
 2026-11-28). No secret is stored and the token expires with its job. Every
@@ -855,6 +858,16 @@ by someone holding write or admin access. The reviewed PR, required CI and
    strict required check, the unattributed-changes rule, merge followed by
    a `no-op`, and pausing by unsetting the variable.
 5. Publication on `workflow_run`, only after those checks.
+
+**Acceptance (2026-11-28, PR #61).** The maintainer accepted the disabled
+executor and transport only. Still **pending, not approved:** publication
+wiring (an entry script, its environment exception and the publish job),
+any write permission, the repository-setting change and activation
+variable, live validation (including commit attribution and signing,
+approved PR CI against the strict required check, and the
+unattributed-changes rule), maintenance support for an open PR behind
+`main`, and every activation step above. The limitations above stand. No
+publishing capability or write permission exists in any workflow.
 
 ## Consequences
 
