@@ -23,6 +23,12 @@
   credentials, the write transport, workflow publication and activation
   remain unresolved or proposed and are not approved. The visual display of
   job summaries and the authenticated local-session check remain unverified.
+  For Phase C5E-2 the maintainer chose credential option A, the workflow
+  `GITHUB_TOKEN` (section 4 note). Section 10 — the publication executor and
+  its GitHub transport, implemented with publication **disabled** and wired
+  into no workflow or script — is **pending maintainer review**. The entry
+  script, the publish job, its write permissions, the repository-setting
+  change and every activation step remain **pending** and not approved.
 - **Date:** 2026-11-28
 - **Scope:** How the README "Test Automation Health" snapshot defined by
   [ADR-0012](0012-readme-test-automation-health.md) may later be refreshed
@@ -259,6 +265,11 @@ anyway and no credential is stored. **Not yet verified, and needed before
 the publish job is enabled:** that an approved approval-required run
 satisfies the strict required check, and how
 `require_extra_approval_for_unattributed_changes` treats automation commits.
+
+> **Note (2026-11-28, C5E-2).** The maintainer chose `GITHUB_TOKEN`
+> (option A) for C5E-2. A GitHub App was not chosen. The two verifications
+> above are still open and remain conditions for enabling a publish job;
+> section 10 records what this choice means for ownership.
 
 ADR-0010 currently says the operator is "local use only". Running its
 reconciler in CI with `GITHUB_TOKEN` (`actions: read`) needs an ADR-0010
@@ -666,6 +677,184 @@ planner only. Still **unresolved or proposed, not approved:** the live
 ownership mechanism, the publication credential, the write transport, the
 publication workflow job and its activation. No publishing capability or
 write permission exists in any workflow.
+
+### 10. C5E-2: publication executor and transport, disabled (implemented, pending review)
+
+**Credential: option A, the workflow `GITHUB_TOKEN`** (maintainer decision,
+2026-11-28). No secret is stored and the token expires with its job. Every
+refresh PR's CI runs wait for the maintainer's approval. GitHub's rulesets
+accept roles, teams, Apps and Dependabot as bypass actors, not the
+built-in Actions identity, so the automation branch **cannot be restricted
+to this identity**, and `github-actions[bot]` is shared by every workflow
+in the repository. No branch isolation is claimed.
+
+**Scope.** Local implementation and synthetic tests only:
+
+- `src/reporting/readme-publication-transport.ts`: the GitHub transport.
+  Reads compose the read-only `createHealthTransport` unchanged (main tip,
+  ancestry, newest attempt) and add GETs for the automation branch ref,
+  raw README bytes at a commit, `compare`, commit files, Git commits and
+  trees, and the branch's pull requests (same-repository heads only). Writes
+  are exactly six fixed requests: `POST /git/refs`, `POST /git/trees`,
+  `POST /git/commits` (explicit single parent; no author, committer or
+  signature fields), `PATCH /git/refs/heads/automation/readme-test-health`
+  with `force: false`, `POST /pulls` (head the automation branch, base
+  `main`) and `PATCH /pulls/{number}` (body only). The adapter type allows
+  only POST and PATCH; there is no DELETE, merge, `main` ref, auto-merge,
+  review or settings request. Responses are `ok`, `rejected` (400, 401,
+  403, 404, 409, 422, 429) or `unknown` (timeout, network, 5xx, redirect,
+  malformed or oversized success body).
+- `src/reporting/readme-publication-executor.ts`: `runPublication`.
+- Tests for both over injected transports and an in-memory synthetic
+  repository.
+
+No workflow, entry script, environment reader, permission, repository
+setting, variable or credential is added or changed, and nothing was
+dispatched. The read-only dry-run workflow is unchanged. A unit test fails
+if any workflow references the publication modules or grants
+`contents: write`, `pull-requests: write` or `write-all`.
+
+**Executor.**
+
+- **Disabled by default.** Without `activation: 'enabled'` it reads,
+  evaluates and plans, then returns `disabled` with the planned step kinds
+  and performs no write.
+- **Independent validation before planning.** The `main` README is read at
+  the tip just resolved. Evidence and the proposal are recomputed with the
+  C5B dry run over that README, and its report is re-validated with the
+  strict report parser, the requested run and attempt, a validated source
+  SHA and a metric digest in the proposed section. The branch history must
+  be complete and a linear first-parent chain from the merge base, every
+  single-parent commit's files are listed, a merge's second parent is
+  checked against `main`, and the branch and merge-base READMEs are read.
+  Every pull request for the branch is listed; a full page is incomplete.
+  When an open PR's marker names an older head, continuity from that head
+  is read and validated.
+- **The accepted C5E-1 planner** reconstructs the expected README from the
+  current `main` README (only the marked section replaced, so badges and
+  every other byte are preserved) and compares the published section with
+  the freshly rendered one, not with its digest comment. Only its step
+  kinds are executed.
+- **No merge.** Any plan needing a merge of `main` stops with
+  `maintenance-required` before writing, and a `no-op` that reports an open
+  PR behind `main` adds `maintenance-required`. `POST /merges` is never
+  used, because checking the result's parents would detect a race only
+  after the branch had changed. Safe fast-forwards are supported.
+- **Revalidation before every write:** the `main` tip, the branch head,
+  the candidate's newest attempt, and the open PR's number, state, head SHA,
+  head branch, base branch and **exact body** are re-read and compared with
+  the expected state; any change (`state-changed-before-write`,
+  `candidate-attempt-superseded`) or read failure (`state-unavailable`)
+  stops. The expected state starts from the planning read and advances only
+  after one of the executor's own writes has succeeded and its response has
+  been validated (the moved ref, the opened PR, the updated body).
+- **Recorded-source re-verification.** Before a write builds on content
+  already on an unmerged branch — a newer commit on top of it, or a PR-body
+  repair pointing at it — the section on the branch head is compared with a
+  section freshly rendered from evidence for its **recorded** source (the
+  latest refresh trailer), ignoring only the `Prepared` row. For the same
+  source as the candidate, that is the candidate's fresh proposal;
+  otherwise `createSourceRenderer` reads the recorded run attempt again
+  with the C5B evidence reader, which must still be eligible, evaluate to
+  complete matching evidence for the recorded commit, and render to the
+  recorded metric digest. A mismatch stops (`recorded-section-mismatch`),
+  and evidence that cannot be verified or reconstructed — expired,
+  superseded, mismatched or unavailable — stops
+  (`recorded-source-unverifiable`). The digest comment is never treated as
+  authenticating the Markdown. This check also runs while publication is
+  disabled. A branch already merged into `main` (behind it) is not
+  re-verified, because the fast-forward discards nothing unmerged.
+- **Commits.** The created tree must equal the parent's tree except
+  `README.md`, whose blob id is recomputed locally. The created commit must
+  have exactly that tree, the expected parent, the planned message, author
+  and committer `github-actions[bot]`, and GitHub's verified signature.
+  Otherwise it stays unreferenced (`created-object-unexpected`). Only then
+  is the branch moved, by a non-force update that GitHub refuses unless it
+  fast-forwards the current ref.
+- **Lost responses.** A definite rejection stops (`write-rejected`). An
+  ambiguous one is never retried: the relevant state is re-read, the
+  observation (`applied`, `not-applied` or `unknown`) is reported, and the
+  run stops (`write-outcome-unknown`). The next run converges through the
+  planner's idempotent cases: an already-published section is a no-op, a
+  commit without a PR only opens the PR, and a lost PR-body update is
+  repaired from validated continuity without a new commit.
+- **Synthetic coverage:** the disabled switch, first publication, repeat
+  no-op, newer evidence, older evidence, the post-merge fast-forward cycle,
+  human edits (including a reverted human commit, which stays in history),
+  a forged unsigned automation-shaped commit, an altered section, changed
+  state before and between writes, a concurrent push refused by the
+  non-force update, a superseded attempt, unreadable state, incomplete
+  history, invalid evaluations, maintenance required, partial success,
+  lost responses for every write kind, a PR body or base changed between
+  planning and a write or between writes, a newer candidate over a tampered
+  older section, a body repair over a tampered section, and an unverifiable
+  recorded source. The production re-renderer is tested in
+  `health-evidence.test.ts` against the C5B synthetic evidence: it
+  reproduces the dry run's proposal byte for byte and renders nothing for a
+  different commit or digest, a superseded attempt or expired evidence.
+
+**Trusted-writer assumption.** Author and committer names, trailers, PR
+markers and GitHub's signature flag are consistency indicators, not proof
+of exclusive ownership: anyone with write access — the maintainer, or any
+workflow or App granted it — can write the automation branch as the same
+or another identity. Independent of identity, the executor detects
+changed files other than `README.md`, README edits outside the markers, a
+section that differs from an independent re-render for the same source,
+non-linear or non-automation-shaped history, and a head that moved since
+the last recorded write without validated continuity. Not detectable, and
+therefore a maintainer trust assumption: a writer producing exactly the
+bytes the automation would produce (harmless by construction), and misuse
+by someone holding write or admin access. The reviewed PR, required CI and
+`main` protection remain the controls.
+
+**Limitations.**
+
+- An open PR left behind `main` cannot be merged under the strict
+  up-to-date check and is not integrated automatically. GitHub's "Update
+  branch" creates a merge commit by a person, which later stops as a human
+  edit. The remedy is a maintainer decision and is not yet defined.
+- After a ref update, GitHub may report the PR's old head briefly; the
+  revalidation before the body update then stops, and the next run repairs
+  the body from continuity.
+- **Remaining races.** Revalidation narrows but cannot close the window
+  between the last read and each write: GitHub offers no compare-and-swap
+  for a PR body, a tree or a commit. The ref update is guarded by GitHub
+  itself (non-force, so a concurrent push is refused rather than
+  overwritten), but a PR body, base or title edited after the final
+  revalidation and before `PATCH /pulls/{number}` lands is overwritten by
+  the automation body; the next run then sees the marker and body it wrote.
+  A base change in that window is not reverted (only the body is sent).
+  Objects created before a stop stay unreferenced and harmless.
+- Re-verifying a recorded source needs its artifacts. Once they expire, a
+  newer candidate on top of that unmerged branch stops as
+  `recorded-source-unverifiable` until the maintainer merges or closes the
+  PR.
+- Not yet observed live: that GitHub records API-created `GITHUB_TOKEN`
+  commits with author and committer `github-actions[bot]`, a verified
+  signature and the exact message. If it does not, the first live
+  publication stops with `created-object-unexpected` without moving the
+  branch.
+- A stopped run converges only when a later run occurs (the next automatic
+  evaluation or a manual dispatch).
+- Branch histories of 100 or more commits, or comparisons of 300 or more
+  files, are treated as incomplete and stop.
+- Once the candidate's artifacts expire, a re-render is impossible and the
+  evaluation is no longer a refresh.
+
+**Remaining activation steps (pending; each needs separate approval):**
+
+1. An entry script and a dated CLAUDE.md environment exception for its token
+   (the publish step only), with an ADR amendment.
+2. A `publish` job: `needs` the dry run; `actions: read`, `contents: write`,
+   `pull-requests: write`; its own concurrency group; gated on a `refresh`
+   decision, an activation variable, and initially a manual dispatch input.
+3. The maintainer enables "Allow GitHub Actions to create and approve pull
+   requests" and sets the activation variable.
+4. Controlled live checks: first publication, repeat no-op, newer evidence,
+   a human-edit refusal, older evidence, approval of the PR's CI and the
+   strict required check, the unattributed-changes rule, merge followed by
+   a `no-op`, and pausing by unsetting the variable.
+5. Publication on `workflow_run`, only after those checks.
 
 ## Consequences
 
