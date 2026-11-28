@@ -38,8 +38,10 @@ import {
   SECTION_START,
   metricIdentity,
   metricsDigest,
+  parseMetricsDigest,
   renderReadmeSection,
 } from './readme-health.ts';
+import { createSourceRenderer } from './readme-publication-executor.ts';
 import { REFRESH_POLICY } from './refresh-decision.ts';
 import { sha256Digest, type BaseTrustPolicy, type DownloadOutcome } from './verdict-cli.ts';
 import type {
@@ -1191,4 +1193,60 @@ test('the runtime diagnostic lists cover every defined code exactly once', () =>
   assert.equal(new Set(EVIDENCE_DIAGNOSTIC_CODES).size, EVIDENCE_DIAGNOSTIC_CODES.length);
   assert.equal(EVIDENCE_DIAGNOSTIC_CODES.length, 2 * 13 + 11);
   assert.equal(new Set(HISTORY_DIAGNOSTIC_CODES).size, HISTORY_DIAGNOSTIC_CODES.length);
+});
+
+/* ------------------------------------------------------------------ *
+ * C5E-2: re-rendering a recorded source for the publication executor
+ * ------------------------------------------------------------------ */
+
+test('source renderer: verified evidence re-renders the same section the dry run proposes', async () => {
+  const w = historyWorld(['src/reporting/x.ts']);
+  const { report } = await dryRun(w, { status: 'ok', text: readmeFor(healthBundle().model) });
+  assert.ok(report.proposedSection !== null);
+  const digest = parseMetricsDigest(report.proposedSection);
+  assert.ok(digest !== undefined);
+  const render = createSourceRenderer(transport(world()), POLICIES);
+  const source = { runId: RUN_ID, runAttempt: ATTEMPT, sourceSha: HEAD, metricsDigest: digest };
+  assert.equal(await render(source, '2026-11-25'), report.proposedSection);
+});
+
+test('source renderer: unverifiable or mismatched recorded sources render nothing', async () => {
+  const section = await createSourceRenderer(transport(world()), POLICIES)(
+    {
+      runId: RUN_ID,
+      runAttempt: ATTEMPT,
+      sourceSha: HEAD,
+      metricsDigest: `sha256:${'0'.repeat(64)}`,
+    },
+    '2026-11-25',
+  );
+  assert.equal(section, null, 'a different digest');
+  const good = historyWorld(['src/reporting/x.ts']);
+  const { report } = await dryRun(good, { status: 'ok', text: readmeFor(healthBundle().model) });
+  const digest = parseMetricsDigest(report.proposedSection ?? '');
+  assert.ok(digest !== undefined);
+  const base = { runId: RUN_ID, runAttempt: ATTEMPT, sourceSha: HEAD, metricsDigest: digest };
+
+  assert.equal(
+    await createSourceRenderer(transport(world()), POLICIES)(
+      { ...base, sourceSha: 'f'.repeat(40) },
+      '2026-11-25',
+    ),
+    null,
+    'a different commit',
+  );
+  const superseded = world();
+  superseded.latestAttempt = ok(ATTEMPT + 1);
+  assert.equal(
+    await createSourceRenderer(transport(superseded), POLICIES)(base, '2026-11-25'),
+    null,
+    'a superseded attempt',
+  );
+  const expired = world();
+  expired.archives.set(700_000_003, { status: 'failed', reason: 'expired' });
+  assert.equal(
+    await createSourceRenderer(transport(expired), POLICIES)(base, '2026-11-25'),
+    null,
+    'expired evidence',
+  );
 });
