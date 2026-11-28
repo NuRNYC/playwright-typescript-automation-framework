@@ -15,10 +15,13 @@
   neither substitutes for the other. The maintainer accepted the implemented
   Phase C5C scope — section 7 (the dispatch-only, read-only dry-run
   workflow) — through PR #57; its four post-merge dispatch checks are
-  recorded there. Phase C5D (section 8: the automatic `workflow_run` trigger
-  of the same read-only dry run) is implemented and pending review. The
-  visual display of job summaries and the authenticated local-session check
-  remain unverified.
+  recorded there. The maintainer accepted the implemented Phase C5D scope —
+  section 8 (the automatic `workflow_run` trigger of the same read-only dry
+  run) — through PR #58; its production checks are recorded there. Phase
+  C5E-1 (section 9: the pure publication planner) is implemented and pending
+  review; publication credentials, the publication workflow and live writes
+  remain proposed. The visual display of job summaries and the authenticated
+  local-session check remain unverified.
 - **Date:** 2026-11-28
 - **Scope:** How the README "Test Automation Health" snapshot defined by
   [ADR-0012](0012-readme-test-automation-health.md) may later be refreshed
@@ -486,7 +489,7 @@ used) and the authenticated **local-session** check.
 
 Publication and its credentials remain **not approved**.
 
-### 8. C5D: automatic `workflow_run` dry run (implemented, pending review)
+### 8. C5D: automatic `workflow_run` dry run (implemented, accepted)
 
 The same read-only workflow gains a second trigger; there is still no
 publish job, write permission, stored credential or setting change.
@@ -547,7 +550,118 @@ evaluation triggered by a production push completion on `main` (decision,
 report and identities as in check 1 of section 7), and one manual dispatch
 showing that `workflow_dispatch` still works.
 
+**Observed production checks (2026-11-28, after the PR #58 merge
+`cc3f0ae`).** Production run 46178866735, attempt 1, completed on `main`:
+
+| Check                                                       | Run                                                                                                          | Observed                                                                                                                                                                                                                                                                                                                   |
+| ----------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Automatic `workflow_run`                                    | [46179192529](https://github.com/NuRNYC/playwright-typescript-automation-framework/actions/runs/46179192529) | Source step selected `workflow_run run 46178866735 attempt 1` from the real payload; `refresh` (`test-affecting-change-since-snapshot`), metrics `unavailable` (`readme-metrics-digest-absent`); aggregate report (1784 bytes); evaluated and trusted SHA both `cc3f0ae` (the run's merge commit was still the `main` tip) |
+| Manual dispatch, same run                                   | [46179268191](https://github.com/NuRNYC/playwright-typescript-automation-framework/actions/runs/46179268191) | Selected `workflow_dispatch run 46178866735 attempt 1`; report identical to the automatic one, including the proposed section                                                                                                                                                                                              |
+| Automatic, after the README badge merge (PR #59, `ae08254`) | [46181121990](https://github.com/NuRNYC/playwright-typescript-automation-framework/actions/runs/46181121990) | Selected run 46180721989 attempt 1; `refresh` (`test-affecting-change-since-snapshot`): the README snapshot is still pinned to `305665b`, before the C5A–C5D code changes                                                                                                                                                  |
+
+Not verified: the visual display of the job summaries, and the
+authenticated local-session check.
+
 Publication, its credentials and a publish job remain **not approved**.
+
+### 9. C5E-1: pure publication planner (implemented, pending review)
+
+`src/reporting/readme-publication.ts` (`planPublication`) decides, from a
+**fresh** refresh decision and a snapshot of live repository state supplied
+by a later integration phase, whether to `stop`, do nothing, or perform an
+ordered list of append-only steps on the single automation branch
+`automation/readme-test-health` and its one pull request into `main`. It
+performs no I/O and cannot write; there is no workflow, transport,
+credential, environment reader or setting change in C5E-1.
+
+- **Writes only for a fresh `refresh`.** Every other decision is a `no-op`
+  (`decision-not-refresh`); the proposed section must carry the candidate's
+  metric digest.
+- **Step types are append-only:** `create-branch` (at the main tip),
+  `commit-section` (one README-only commit whose parent is an **expected**
+  SHA, followed by a non-force ref update), `merge-main` (a merge commit with
+  the branch head as first parent), `fast-forward-branch`, `open-pr` and
+  `update-pr-body`. No step can force-update, delete, write to `main`,
+  enable auto-merge or bypass protection.
+- **Bytes outside the markers:** the new README is the **current main**
+  README with only the marked section replaced, so the badge row and every
+  other byte are preserved.
+- **At most one open PR;** several open PRs, a PR for another branch or base,
+  an open PR without the branch, or an open PR whose head is not the branch
+  head all stop.
+- **Ordering:** the branch's latest recorded source (from its newest refresh
+  commit trailer) is compared by caller-computed ancestry and, for the same
+  source commit, by attempt; older or divergent evidence stops
+  (`older-than-branch`) whatever its run id.
+- **Branch history:** every commit unique to the branch must be either an
+  automation refresh commit (expected identity, exactly one
+  `Readme-Health-Source` trailer, one parent, only `README.md`) or an
+  automation merge of main (two parents, a `Readme-Health-Merge` trailer
+  naming its second parent, which must be on `main`). Inherited main commits
+  reach the branch only through such merges, so a merge may touch any file
+  while a refresh commit may not. The end state must differ from the merge
+  base only in `README.md`, and only inside the markers. Anything else stops
+  (`human-edit-detected`, `unrelated-branch-change`,
+  `readme-edited-outside-section`, `branch-history-unknown`).
+- **Ownership is not authenticated by the planner.** Author and committer
+  strings, trailers, PR-body markers and GitHub-verified commit signatures
+  are each only consistency indicators, not proof that the automation alone
+  controls the branch. The live ownership and credential mechanism — which
+  credential, which branch protection, and whether a ruleset restricted to
+  that identity is available for it in this repository — is **unresolved**
+  and must be verified by the integration phase before writes are enabled.
+  Until then the planner's approved baseline is the `head=` recorded in the
+  open PR's marker by the last automation write; a different branch head
+  stops (`branch-moved-since-last-publication`) unless validated continuity
+  is supplied (below).
+- **Published state must agree.** When the branch carries a refresh commit,
+  its section must contain exactly that trailer's run pin and metric digest
+  (`published-state-inconsistent`), and an open PR's marker must name the same
+  source at its recorded head (`pr-marker-source-mismatch`). A matching
+  trailer alone never means `already-published`: the published section must
+  also equal the freshly rendered section for that source, ignoring only its
+  `Prepared` row (`published-section-mismatch`). The digest comment does not
+  authenticate the surrounding Markdown; the integration phase must
+  re-render from validated evidence, and once that evidence has expired the
+  published Markdown is unverified beyond these checks.
+- **Lost-response repair.** If a refresh commit or a main integration
+  succeeded but the PR-body update was lost, the next evaluation finds the
+  branch ahead of the marker's head. Repair is allowed only when the caller
+  supplies validated continuity — the marker's head is an ancestor of the
+  current head, and the complete list of commits in between, each of which
+  satisfies the automation contract — and the marker names the source that
+  was current at its head. The plan then updates the PR body only, without a
+  new commit. Unknown, incomplete or mismatched continuity, or any human
+  commit, stops; strict refusal stays the default when proof is absent.
+- **Cases covered:** first publication; repeated evaluation
+  (`already-published`); newer evidence (append and body update); `main`
+  advanced (merge main, then commit on the merge result); a merged PR (fast
+  forward the branch, then a fresh cycle); a manually closed PR
+  (`refresh-pr-closed`, never reopened or replaced automatically); partial
+  success (a commit without a PR only opens the PR; a branch at the main tip
+  without commits gets the commit and PR).
+- **Revalidation and non-atomicity:** every plan carries the expected main
+  SHA, branch SHA and open-PR number and head. Checks across `main` and the
+  branch are not one atomic transaction, so the executor must re-read them
+  before every step and stop on any change; commits are created against the
+  expected parent and published by a non-force ref update, which GitHub
+  rejects unless it is a fast-forward of the current ref. A README blob SHA
+  alone is not the concurrency guard. A merge conflict stops without
+  overwriting. Required CI and the `main` protections still apply.
+- **A PR left behind `main`:** on a `no-op` the plan reports
+  `open-pr-behind-main` instead of silently stranding the PR under strict
+  up-to-date checks, and writes nothing (an automatic integration on every
+  no-op could cascade CI runs). An explicit operator request
+  (`maintenance: 'integrate-main'`) plans only a merge of main and a body
+  update for a valid open PR. Merging main into the automation branch
+  triggers PR CI, not a production push, so it cannot start a refresh loop.
+- **Lost evaluations:** a queued evaluation dropped by concurrency is not
+  assumed to be covered by the next pending run, which may be ineligible.
+  Recovery is a manual dispatch of the dry run against the latest eligible
+  production run; the planner's idempotent cases then converge.
+
+Publication credentials, the publication workflow and every live write
+remain **proposed and not approved**.
 
 ## Consequences
 
