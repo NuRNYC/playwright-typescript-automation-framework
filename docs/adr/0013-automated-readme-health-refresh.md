@@ -34,8 +34,13 @@
   **pending** and not approved. Section 11 (C5E-3: the publication entry
   script, a manual-only publication workflow kept read-only and unarmed,
   and explicit integrate-main maintenance, with two additive contract
-  changes approved by the maintainer on 2026-11-28) is **implemented and
-  pending maintainer review**. Activation is not accepted.
+  changes approved by the maintainer on 2026-11-28) was accepted by the
+  maintainer through PR #62 on 2026-11-29: the entry script and its
+  environment exception, the disabled manual-only workflow wiring, explicit
+  integrate-main maintenance, and the history, continuity and
+  result-validation changes. Write permissions, settings changes,
+  activation, automatic publication and live validation remain **pending**
+  and not approved.
 - **Date:** 2026-11-28
 - **Scope:** How the README "Test Automation Health" snapshot defined by
   [ADR-0012](0012-readme-test-automation-health.md) may later be refreshed
@@ -884,7 +889,7 @@ publishing capability or write permission exists in any workflow.
 > accepted on later evaluations (section 11). The text above remains the
 > record of C5E-2 as accepted.
 
-### 11. C5E-3: publication wiring and explicit maintenance (implemented, pending review)
+### 11. C5E-3: publication wiring and explicit maintenance (implemented, accepted — disabled wiring and maintenance only)
 
 Live publication stays **disabled**. Nothing in this section grants a
 write permission, sets the activation variable, changes a repository
@@ -1058,6 +1063,19 @@ all three repository-side parts.
 - Not yet observed live: attribution and signing of API-created
   `GITHUB_TOKEN` commits and merges, approval of PR CI, the strict required
   check after approval, and the unattributed-changes rule.
+
+**Acceptance (2026-11-29, PR #62).** The maintainer accepted the
+publication entry script and its `README_HEALTH_PUBLISH_TOKEN` environment
+exception, the disabled manual-only workflow wiring (read-only
+permissions, `--activation disabled`, gated on the `publish` input and the
+unset activation variable), explicit integrate-main maintenance, and the
+history, continuity and result-validation changes, together with the
+corresponding ADR-0010 amendment. Still **pending, not approved:** any
+write permission, the repository-setting change, the activation variable,
+`--activation enabled`, automatic publication, and live validation
+(attribution and signing, PR CI approval, the strict required check and the
+unattributed-changes rule). The limitations above stand. No workflow holds
+a write permission.
 
 ## Consequences
 

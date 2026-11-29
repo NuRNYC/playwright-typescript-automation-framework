@@ -57,7 +57,7 @@ job summary and artifact (docs/adr/0012-readme-test-automation-health.md).
     dispatch and `workflow_run`) only the
     evaluate step maps the job's read-only `github.token` (`actions: read`,
     `contents: read`) to it. No stored secret is used.
-  - `scripts/readme-health-publish.ts` (ADR-0013 C5E-3, pending review) reads
+  - `scripts/readme-health-publish.ts` (ADR-0013 C5E-3, accepted 2026-11-29) reads
     only `README_HEALTH_PUBLISH_TOKEN`, for README health publication and
     explicit integrate-main maintenance. Writes happen only with
     `--activation enabled`. In `.github/workflows/readme-health-publish.yml`

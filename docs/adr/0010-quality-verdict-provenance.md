@@ -10,7 +10,7 @@
   and [`docs/security-testing-policy.md`](../security-testing-policy.md).
   Changes no code, workflow, schema or test.
 - **Amended:** 2026-11-28 — read-only use of the transport and reconciler in
-  the ADR-0013 dry-run workflow, and (C5E-3, pending review) in the unarmed
+  the ADR-0013 dry-run workflow, and (C5E-3, accepted 2026-11-29) in the unarmed
   publication workflow (see the notes under "Token"); 2026-11-26 —
   evidence precedence: established contradictions
   and confirmed untrusted origins take precedence over missing evidence; see
@@ -265,7 +265,8 @@ change.
 > verdict bundle is produced there. `tests.yml` permissions are unchanged, and
 > the operator tool (`scripts/verify-quality-verdict.ts`) stays a local tool.
 >
-> **Amended on 2026-11-28 (ADR-0013 C5E-3, proposed, pending review).** The
+> **Amended on 2026-11-28 (ADR-0013 C5E-3; accepted by the maintainer through
+> PR #62 on 2026-11-29).** The
 > same read-only transport and reconciler are also used, through the README
 > health evaluator and recorded-source renderer, by the manual-only
 > publication workflow (`readme-health-publish.yml`) and its entry script
