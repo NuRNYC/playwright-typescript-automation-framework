@@ -1,9 +1,11 @@
 # README health publication: live activation runbook
 
-Status: **prepared, not executed** (ADR-0013 section 12, C5E-4; the
-preparation was accepted through PR #63 on 2026-11-29, and live validation
-is pending). Every step is a separate maintainer action, taken in order, after
-the activation PR is reviewed and merged. Stop at the first unexpected
+Status: **partially executed** (ADR-0013 section 12, C5E-4; the
+preparation was accepted through PR #63 on 2026-11-29). Steps 1, 2 and 4–6
+were observed on 2026-11-29 (see "Observed results" below); steps 7, 8, 10
+and the explicit paused-gate check of step 11 are pending. Every step is a
+separate maintainer action, taken in order, after the activation PR is
+reviewed and merged. Stop at the first unexpected
 result: pause (step 0.3), keep the evidence, and report. Never retry a
 write, patch a step or work around a check.
 
@@ -88,9 +90,13 @@ gated off.
 > `preflight-committer-email-mismatch`. Object `8d47da3…` showed the bot
 > as author, `GitHub <noreply@github.com>` as committer, verification
 > `valid`, and no final LF. The commit contract was amended accordingly
-> (ADR-0013 section 12; accepted through PR #65 on 2026-11-29); the
-> preflight is to be repeated
-> under it. Two-parent behaviour is not yet observed.
+> (ADR-0013 section 12; accepted through PR #65 on 2026-11-29).
+>
+> Third attempt (2026-11-29, run 46224338315): **passed**. Both commits
+> (`e19dcd8…`, single-parent; `f17fa30…`, two-parent with parents
+> `[e19dcd8…, 06df7d0…]`) had the bot author, the GitHub committer,
+> verification `valid`, exact messages and `main`'s tree. The gate was open
+> for 7 seconds.
 
 ## 3. Select fresh eligible evidence
 
@@ -192,6 +198,31 @@ metrics. A `mode=publish` dispatch for that run is also a `no-op`.
 3. Turn the repository setting back off if publication is to stay paused.
 
 Expected: the `publish` job is skipped.
+
+## Observed results (2026-11-29)
+
+These observations were accepted by the maintainer through PR #67 on
+2026-11-29. The pending steps below are not accepted.
+
+| Step                | Run                    | Observed                                                                                                     |
+| ------------------- | ---------------------- | ------------------------------------------------------------------------------------------------------------ |
+| 1. Disabled gate    | 46213036084            | `publish` job skipped                                                                                        |
+| 2. Preflight        | 46224338315            | `passed` (after runs 46213793701 and 46216172504 failed and the commit contract was amended)                 |
+| 4. First refresh PR | 46227132341            | `published`: PR #66, branch head `8f89c5af67aa597a9712b5de36299f9cbf551c22`, one verified README-only commit |
+| 5. Repeat           | 46228996058            | `no-op` / `already-published`, no writes                                                                     |
+| 6. PR CI            | 46227154096, attempt 2 | approved by the maintainer; `checks`, both shards and the required `test` passed, from integration 15368     |
+
+For step 6, PR #66 was `CLEAN` with zero reviews under the current ruleset,
+and the unattributed-changes rule did not require an extra approval for
+that PR. This is an observation for PR #66, not a guarantee for later PRs.
+
+The PR-creation setting was enabled manually for step 4 only and restored
+to `false` afterwards. The activation variable is unset.
+
+Pending: step 7 (maintenance after `main` advances), step 8 (newer evidence
+updating PR #66), step 10 (protected merge and the following no-op), and an
+explicit paused-gate check after publication (step 11). Automatic
+publication is not approved.
 
 ## Checks that need extra production runs or repository changes
 

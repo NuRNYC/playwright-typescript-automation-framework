@@ -44,9 +44,13 @@
   write permissions and `--activation enabled` behind the still-unset
   activation variable — an object-only preflight mode and the live
   activation runbook) was accepted by the maintainer through PR #63 on
-  2026-11-29, as preparation only. C5E-4 is not complete: live validation,
-  the repository-setting change, setting the activation variable and
-  automatic publication remain **pending** and not approved.
+  2026-11-29, as preparation only. C5E-4 is not complete. Live validation
+  is **partially observed** (2026-11-29, section 12 live-validation record):
+  the object-only preflight, the first publication (PR #66), approved PR CI
+  and a repeat no-op passed; maintenance after `main` advances, newer
+  evidence, the protected merge and its no-op, and an explicit paused-gate
+  check after publication remain **pending**. Automatic publication is not
+  approved.
 - **Date:** 2026-11-28
 - **Scope:** How the README "Test Automation Health" snapshot defined by
   [ADR-0012](0012-readme-test-automation-health.md) may later be refreshed
@@ -1269,6 +1273,62 @@ publication. The variable is unset and the setting is off.
 > The acceptance covers this commit contract only. Live verification of
 > two-parent API commits, a passing preflight under the amended contract,
 > and every publication validation step of the runbook remain **pending**.
+
+> **Live-validation record (2026-11-29; observations accepted by the
+> maintainer through PR #67 on 2026-11-29).** Observed facts,
+> each from one controlled run. The activation variable was set only for
+> each dispatch, by a script that deletes it when the job starts or after
+> 120 seconds and on any error or interruption; each time it was confirmed
+> unset afterwards.
+>
+> - **Preflight under the amended contract — passed.** Run 46224338315 (on
+>   `main` at `06df7d0`): outcome `passed`, no reasons, tree and both
+>   commits `created-valid`. The single-parent commit
+>   `e19dcd8ad49456fe3fe3f9c9d37f5943aa3a34aa` has parents `[06df7d0…]`, and
+>   the two-parent commit `f17fa3079544f88d7c3f906e98b0d1a1760758bb` has
+>   parents `[e19dcd8…, 06df7d0…]`. Both have `main`'s tree, author
+>   `github-actions[bot]`, committer `GitHub <noreply@github.com>`,
+>   verification `valid`, and exact messages without a final LF. This is
+>   the first live observation of a two-parent API commit; no ref or PR
+>   changed.
+> - **First publication — published.** For this run only, the maintainer
+>   enabled "Allow GitHub Actions to create and approve pull requests"
+>   manually (an automated settings change was refused by the operator's
+>   permission controls). Run 46227132341 published evidence run
+>   46218036022, attempt 1 (source `06df7d0`) with steps `create-branch`,
+>   `commit-section` and `open-pr`, and no reconciliation. It created
+>   `automation/readme-test-health` at
+>   `8f89c5af67aa597a9712b5de36299f9cbf551c22` and PR #66. The commit has
+>   the single parent `06df7d0`, the bot author, the GitHub committer,
+>   verification `valid` and the exact message, and changes only the marked
+>   section of `README.md`. Every byte outside the markers, including the
+>   badges, is unchanged. The section's pin and metric digest match the
+>   validated evidence, and the PR's base, head and body marker are exact.
+> - **Approved PR CI.** PR #66's `pull_request` run 46227154096 waited in
+>   `action_required` until the maintainer approved it. Attempt 2 then
+>   passed `checks`, both shards and the required `test`, all reported by
+>   integration 15368 (GitHub Actions), as the ruleset requires; `health`
+>   was skipped.
+> - **Merge state.** With the branch up to date and `test` passing, PR #66
+>   was `CLEAN` with zero reviews under the current ruleset. In particular,
+>   `require_extra_approval_for_unattributed_changes` did not require an
+>   extra approval **for PR #66**. This is an observation for that PR, not
+>   a guarantee for every future automation PR.
+> - **Repeat publication — no writes.** Run 46228996058, for the same
+>   evidence, returned `no-op` / `already-published` with no planned or
+>   completed steps and no reconciliation. PR #66's head, commit count and
+>   body were unchanged, it remained the only refresh PR, and `main` was
+>   unchanged.
+> - **Afterwards:** the activation variable is unset, and the maintainer
+>   restored the PR-creation setting to `false`
+>   (`default_workflow_permissions` stayed `read` throughout).
+>
+> Still **pending** (C5E-4 is not complete): integrate-main maintenance
+> after `main` advances, newer evidence updating the existing PR, the
+> protected merge and the following no-op, and an explicit paused-gate
+> check after publication. Automatic publication remains **unapproved**.
+> The acceptance covers the recorded observations only; it does not accept
+> those pending checks or approve automatic publication.
 
 ## Consequences
 
