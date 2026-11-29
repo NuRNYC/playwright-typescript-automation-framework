@@ -1202,7 +1202,8 @@ repository setting "Allow GitHub Actions to create and approve pull
 requests", setting the `README_HEALTH_PUBLISH` variable, and automatic
 publication. The variable is unset and the setting is off.
 
-> **Live preflight and diagnostics (2026-11-29, pending review).** The first
+> **Live preflight and diagnostics (2026-11-29; diagnostics accepted by the
+> maintainer through PR #64 on 2026-11-29).** The first
 > enabled preflight (run 46213793701, on `main` at `f82ad8a`, the
 > activation variable set for that run only and deleted once the job had
 > started) **failed**: the tree was valid, and the single-parent commit was
@@ -1218,7 +1219,9 @@ publication. The variable is unset and the setting is off.
 > created objects' SHAs. Both message kinds still fail; no whitespace is
 > trimmed, and no acceptance check of the preflight or of real publication
 > is changed. Any change to the expected identity or message is a separate,
-> documented decision.
+> documented decision. The acceptance covers the diagnostics only: live
+> validation remains incomplete, the preflight is to be repeated, and no
+> change to the expected identity or message contract is approved.
 
 ## Consequences
 
