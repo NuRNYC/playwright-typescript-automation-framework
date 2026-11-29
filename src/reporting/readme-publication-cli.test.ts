@@ -384,6 +384,7 @@ const PASSED: PreflightResult = {
   reasons: [],
   mainSha: 'c'.repeat(40),
   objects: { tree: 'created-valid', singleParent: 'created-valid', twoParent: 'created-valid' },
+  commits: { singleParent: 'd'.repeat(40), twoParent: 'e'.repeat(40) },
 };
 
 test('preflight results are strictly validated, including consistency', () => {
@@ -392,30 +393,48 @@ test('preflight results are strictly validated, including consistency', () => {
     {
       ...PASSED,
       outcome: 'failed',
-      reasons: ['preflight-identity-mismatch', 'preflight-signature-unverified'],
+      reasons: ['preflight-committer-name-mismatch', 'preflight-message-trailing-newline-mismatch'],
       objects: {
         tree: 'created-valid',
         singleParent: 'created-invalid',
-        twoParent: 'created-invalid',
+        twoParent: 'not-attempted',
       },
+      commits: { singleParent: 'd'.repeat(40), twoParent: null },
     },
     {
       ...PASSED,
       outcome: 'stopped',
       reasons: ['write-outcome-unknown'],
       objects: { tree: 'created-valid', singleParent: 'unknown', twoParent: 'not-attempted' },
+      commits: { singleParent: null, twoParent: null },
     },
     {
       ...PASSED,
       outcome: 'disabled',
       reasons: ['preflight-disabled'],
       objects: { tree: 'not-attempted', singleParent: 'not-attempted', twoParent: 'not-attempted' },
+      commits: { singleParent: null, twoParent: null },
     },
   ];
   for (const r of accepted) assert.deepEqual(parsePreflightResult(serializePreflightResult(r)), r);
   const refused: unknown[] = [
     { ...PASSED, extra: true },
-    { ...PASSED, reasons: ['preflight-identity-mismatch'] },
+    { ...PASSED, reasons: ['preflight-author-name-mismatch'] },
+    { ...PASSED, outcome: 'failed', reasons: ['preflight-identity-mismatch'] },
+    { ...PASSED, commits: { singleParent: 'D'.repeat(40), twoParent: 'e'.repeat(40) } },
+    { ...PASSED, commits: { singleParent: 'd'.repeat(39), twoParent: 'e'.repeat(40) } },
+    { ...PASSED, commits: { singleParent: 'd'.repeat(40), twoParent: 'd'.repeat(40) } },
+    { ...PASSED, commits: { singleParent: null, twoParent: 'e'.repeat(40) } },
+    { ...PASSED, commits: { singleParent: 'd'.repeat(40) } },
+    { ...PASSED, commits: { singleParent: 'd'.repeat(40), twoParent: 'e'.repeat(40), name: 'x' } },
+    {
+      ...PASSED,
+      outcome: 'stopped',
+      reasons: ['write-outcome-unknown'],
+      objects: { tree: 'created-valid', singleParent: 'unknown', twoParent: 'not-attempted' },
+      commits: { singleParent: 'd'.repeat(40), twoParent: null },
+    },
+    { ...PASSED, commits: { singleParent: 'github-actions[bot]', twoParent: 'e'.repeat(40) } },
     { ...PASSED, objects: { ...PASSED.objects, twoParent: 'created-invalid' } },
     { ...PASSED, mainSha: null },
     { ...PASSED, outcome: 'failed', reasons: [] },
@@ -438,4 +457,10 @@ test('the preflight summary says no ref or pull request is touched', () => {
   const md = renderPreflightSummary(PASSED);
   assert.match(md, /no branch, ref or pull request is created, moved or edited/);
   assert.match(md, /\| Two-parent commit \| `created-valid` \|/);
+  assert.match(md, new RegExp(`\\| Single-parent object \\| \`${'d'.repeat(40)}\` \\|`));
+  const none = renderPreflightSummary({
+    ...PASSED,
+    commits: { singleParent: null, twoParent: null },
+  });
+  assert.match(none, /\| Two-parent object \| none \|/);
 });

@@ -1128,6 +1128,10 @@ commits are observed with objects nothing references:
   `github-actions[bot]`, verified signature — and reports which expectation
   failed with fixed codes; no check is relaxed; an invalid single-parent
   commit fails fast, so no two-parent commit is attempted;
+- reports, for each commit object GitHub returned (valid or not), its
+  validated 40-character lowercase SHA, or null when none was returned, so
+  the recorded metadata can be inspected read-only; no recorded name,
+  email or message is ever printed;
 - re-reads `main`, the branch and the pull requests afterwards and
   requires them unchanged;
 - never creates or moves a ref, never opens or edits a pull request, and
@@ -1197,6 +1201,24 @@ runbook. This is preparation only; C5E-4 is **not complete**. Still
 repository setting "Allow GitHub Actions to create and approve pull
 requests", setting the `README_HEALTH_PUBLISH` variable, and automatic
 publication. The variable is unset and the setting is off.
+
+> **Live preflight and diagnostics (2026-11-29, pending review).** The first
+> enabled preflight (run 46213793701, on `main` at `f82ad8a`, the
+> activation variable set for that run only and deleted once the job had
+> started) **failed**: the tree was valid, and the single-parent commit was
+> invalid with `preflight-message-mismatch` and `preflight-identity-mismatch`
+> (signature verified); no two-parent commit was attempted and no ref or
+> pull request changed. That result did not say which field differed or
+> include the object's SHA. The diagnostic change replaces the identity code
+> with `preflight-author-name-mismatch`, `preflight-author-email-mismatch`,
+> `preflight-committer-name-mismatch` and
+> `preflight-committer-email-mismatch`, classifies a message difference as
+> `preflight-message-trailing-newline-mismatch` (only trailing newlines
+> differ) or `preflight-message-mismatch` (anything else), and reports the
+> created objects' SHAs. Both message kinds still fail; no whitespace is
+> trimmed, and no acceptance check of the preflight or of real publication
+> is changed. Any change to the expected identity or message is a separate,
+> documented decision.
 
 ## Consequences
 

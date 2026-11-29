@@ -349,13 +349,17 @@ export function renderPublicationSummary(result: PublicationResult): string {
  * Preflight results
  * ------------------------------------------------------------------ */
 
-const PREFLIGHT_KEYS = ['kind', 'outcome', 'reasons', 'mainSha', 'objects'];
+const PREFLIGHT_KEYS = ['kind', 'outcome', 'reasons', 'mainSha', 'objects', 'commits'];
 const PREFLIGHT_OUTCOMES = ['passed', 'failed', 'stopped', 'disabled'];
 const PREFLIGHT_CHECKS = new Set<string>([
   'preflight-tree-mismatch',
   'preflight-parents-mismatch',
+  'preflight-message-trailing-newline-mismatch',
   'preflight-message-mismatch',
-  'preflight-identity-mismatch',
+  'preflight-author-name-mismatch',
+  'preflight-author-email-mismatch',
+  'preflight-committer-name-mismatch',
+  'preflight-committer-email-mismatch',
   'preflight-signature-unverified',
   'preflight-state-changed',
 ]);
@@ -388,6 +392,20 @@ export function parsePreflightResult(text: string): PreflightResult | undefined 
   const states = new Set<string>(PREFLIGHT_OBJECT_STATES);
   const order = [v.objects.tree, v.objects.singleParent, v.objects.twoParent];
   if (!order.every((s) => typeof s === 'string' && states.has(s))) return undefined;
+  // A commit SHA is present exactly when that commit object was returned.
+  if (!exactKeys(v.commits, ['singleParent', 'twoParent'])) return undefined;
+  const pairs: [unknown, unknown][] = [
+    [v.objects.singleParent, v.commits.singleParent],
+    [v.objects.twoParent, v.commits.twoParent],
+  ];
+  for (const [state, sha] of pairs) {
+    const returned = state === 'created-valid' || state === 'created-invalid';
+    if (sha !== null && (typeof sha !== 'string' || !SHA.test(sha))) return undefined;
+    if (returned !== (sha !== null)) return undefined;
+  }
+  if (v.commits.singleParent !== null && v.commits.singleParent === v.commits.twoParent) {
+    return undefined;
+  }
   const r = value as unknown as PreflightResult;
   // Attempted in order: a later object only after an earlier one was created.
   for (let i = 1; i < order.length; i++) {
@@ -414,6 +432,10 @@ export function parsePreflightResult(text: string): PreflightResult | undefined 
   }
 }
 
+function sha(value: string | null): string {
+  return value === null ? 'none' : `\`${value}\``;
+}
+
 export function renderPreflightSummary(result: PreflightResult): string {
   const lines = [
     '## README health preflight',
@@ -430,6 +452,8 @@ export function renderPreflightSummary(result: PreflightResult): string {
     `| Tree | \`${result.objects.tree}\` |`,
     `| Single-parent commit | \`${result.objects.singleParent}\` |`,
     `| Two-parent commit | \`${result.objects.twoParent}\` |`,
+    `| Single-parent object | ${sha(result.commits.singleParent)} |`,
+    `| Two-parent object | ${sha(result.commits.twoParent)} |`,
   ];
   return `${lines.join('\n')}\n`;
 }

@@ -127,6 +127,10 @@ class FakeGitHub {
   readonly faults = new Map<WriteKind, Fault>();
   readonly failingReads = new Set<keyof PublicationReads>();
   commitIdentity: Person = BOT;
+  /** When set, GitHub records this committer instead of `commitIdentity`. */
+  commitCommitter: Person | undefined = undefined;
+  /** How GitHub records a created commit's message (identity by default). */
+  recordMessage: (message: string) => string = (message) => message;
   signsCommits = true;
   compareComplete = true;
   private counter = 0;
@@ -371,8 +375,9 @@ class FakeGitHub {
             [parent],
             tree,
             this.commitIdentity,
-            message,
+            this.recordMessage(message),
             this.signsCommits,
+            this.commitCommitter ?? this.commitIdentity,
           );
           return { status: 'ok', value: { ...this.listed(sha), tree } };
         }),
@@ -382,8 +387,9 @@ class FakeGitHub {
             [parents[0], parents[1]],
             tree,
             this.commitIdentity,
-            message,
+            this.recordMessage(message),
             this.signsCommits,
+            this.commitCommitter ?? this.commitIdentity,
           );
           return { status: 'ok', value: { ...this.listed(sha), tree } };
         }),
@@ -1592,6 +1598,7 @@ test('preflight creates only unreferenced objects and validates both commit shap
     reasons: [],
     mainSha: gh.main,
     objects: { tree: 'created-valid', singleParent: 'created-valid', twoParent: 'created-valid' },
+    commits: r.commits,
   });
   assert.deepEqual(gh.writeLog.slice(writes), ['createTree', 'createCommit', 'createMergeCommit']);
   assert.ok(!gh.writeLog.slice(writes).some((w) => REF_WRITES.includes(w)), 'no ref or PR write');
@@ -1606,6 +1613,7 @@ test('preflight creates only unreferenced objects and validates both commit shap
   assert.deepEqual(single.parents, [gh.main]);
   assert.equal(single.message, preflightMessage('single', gh.main));
   assert.deepEqual(merge.parents, [single.sha, gh.main]);
+  assert.deepEqual(r.commits, { singleParent: single.sha, twoParent: merge.sha });
   assert.equal(single.tree, gh.commits.get(gh.main)?.tree, "main's own tree");
 });
 
@@ -1617,30 +1625,116 @@ test('a disabled preflight creates nothing', async () => {
   assert.deepEqual(gh.writeLog, []);
 });
 
-test('preflight reports unexpected attribution or signing without relaxing any check', async () => {
-  const cases: [string, (gh: FakeGitHub) => void, string][] = [
-    ['identity', (gh) => (gh.commitIdentity = HUMAN), 'preflight-identity-mismatch'],
+test('preflight reports each attribution, message and signing difference without relaxing any check', async () => {
+  const cases: [string, (gh: FakeGitHub) => void, string[]][] = [
     [
-      'committer',
-      (gh) => (gh.commitIdentity = { ...BOT, email: 'noreply@github.com' }),
-      'preflight-identity-mismatch',
+      'human author and committer',
+      (gh) => (gh.commitIdentity = HUMAN),
+      [
+        'preflight-author-name-mismatch',
+        'preflight-author-email-mismatch',
+        'preflight-committer-name-mismatch',
+        'preflight-committer-email-mismatch',
+      ],
     ],
-    ['signature', (gh) => (gh.signsCommits = false), 'preflight-signature-unverified'],
+    [
+      'author email only',
+      (gh) => (gh.commitIdentity = { ...BOT, email: 'other@example.invalid' }),
+      ['preflight-author-email-mismatch', 'preflight-committer-email-mismatch'],
+    ],
+    [
+      'GitHub as committer',
+      (gh) => (gh.commitCommitter = { name: 'GitHub', email: 'noreply@github.com' }),
+      ['preflight-committer-name-mismatch', 'preflight-committer-email-mismatch'],
+    ],
+    [
+      'committer name only',
+      (gh) => (gh.commitCommitter = { ...BOT, name: 'GitHub' }),
+      ['preflight-committer-name-mismatch'],
+    ],
+    [
+      'trailing newline stripped',
+      (gh) => (gh.recordMessage = (m) => m.replace(/\n+$/, '')),
+      ['preflight-message-trailing-newline-mismatch'],
+    ],
+    [
+      'trailing newline added',
+      (gh) => (gh.recordMessage = (m) => `${m}\n`),
+      ['preflight-message-trailing-newline-mismatch'],
+    ],
+    [
+      'other whitespace is not ignored',
+      (gh) => (gh.recordMessage = (m) => `${m} `),
+      ['preflight-message-mismatch'],
+    ],
+    [
+      'leading whitespace is not ignored',
+      (gh) => (gh.recordMessage = (m) => ` ${m}`),
+      ['preflight-message-mismatch'],
+    ],
+    ['signature', (gh) => (gh.signsCommits = false), ['preflight-signature-unverified']],
   ];
-  for (const [name, tweak, reason] of cases) {
+  for (const [name, tweak, expected] of cases) {
     const { gh } = world();
     tweak(gh);
     const before = refState(gh);
     const r = await preflight(gh);
     assert.equal(r.outcome, 'failed', name);
-    assert.deepEqual(r.reasons, [reason], name);
+    assert.deepEqual(r.reasons, expected, name);
     assert.deepEqual(r.objects, {
       tree: 'created-valid',
       singleParent: 'created-invalid',
       twoParent: 'not-attempted',
     });
+    // The invalid object's SHA is reported so it can be inspected read-only.
+    const created = [...gh.commits.values()].find((c) =>
+      c.message.includes('Readme-Health-Preflight'),
+    );
+    assert.ok(created, name);
+    assert.deepEqual(r.commits, { singleParent: created.sha, twoParent: null }, name);
+    assert.deepEqual(gh.writeLog, ['createTree', 'createCommit'], name);
     assert.equal(refState(gh), before, name);
   }
+});
+
+test('the preflight result never carries arbitrary recorded metadata', async () => {
+  const canary = 'METADATA-CANARY';
+  const { gh } = world();
+  gh.commitIdentity = { name: `${canary}-name`, email: `${canary}@example.invalid` };
+  gh.recordMessage = (m) => `${m}${canary}-message`;
+  const r = await preflight(gh);
+  const text = serializePreflightResult(r);
+  assert.ok(!text.includes(canary), text);
+  assert.ok(!text.includes('example.invalid'));
+  assert.match(text, /"singleParent": "[0-9a-f]{40}"/);
+});
+
+test('a passing preflight reports both distinct object SHAs', async () => {
+  const { gh } = world();
+  const r = await preflight(gh);
+  assert.equal(r.outcome, 'passed');
+  assert.ok(r.commits.singleParent && r.commits.twoParent);
+  assert.notEqual(r.commits.singleParent, r.commits.twoParent);
+  assert.deepEqual(gh.commits.get(r.commits.twoParent)?.parents, [r.commits.singleParent, gh.main]);
+});
+
+test('a returned commit object with an invalid SHA is reported as null', async () => {
+  const { gh } = world();
+  const writes = gh.writes();
+  const r = await runPreflight(
+    { activation: 'enabled' },
+    {
+      reads: gh.reads(),
+      writes: {
+        ...writes,
+        createCommit: async (message, tree, parent) => {
+          const c = await writes.createCommit(message, tree, parent);
+          return c.status === 'ok' ? { status: 'ok', value: { ...c.value, sha: 'NOT-A-SHA' } } : c;
+        },
+      },
+    },
+  );
+  assert.equal(r.commits.singleParent, null);
 });
 
 test('preflight stops on rejected or lost writes and never retries', async () => {

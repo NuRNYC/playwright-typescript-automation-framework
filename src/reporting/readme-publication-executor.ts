@@ -1068,8 +1068,14 @@ export const PREFLIGHT_REASONS = [
   'state-unavailable',
   'preflight-tree-mismatch',
   'preflight-parents-mismatch',
+  /** The message differs only by trailing newlines (diagnostic; still a failure). */
+  'preflight-message-trailing-newline-mismatch',
+  /** Any other message difference. */
   'preflight-message-mismatch',
-  'preflight-identity-mismatch',
+  'preflight-author-name-mismatch',
+  'preflight-author-email-mismatch',
+  'preflight-committer-name-mismatch',
+  'preflight-committer-email-mismatch',
   'preflight-signature-unverified',
   'write-rejected',
   'write-outcome-unknown',
@@ -1096,6 +1102,15 @@ export interface PreflightResult {
     readonly tree: PreflightObjectState;
     readonly singleParent: PreflightObjectState;
     readonly twoParent: PreflightObjectState;
+  };
+  /**
+   * The validated SHA of each commit object GitHub returned, valid or not,
+   * so its recorded metadata can be inspected read-only; null when no valid
+   * object SHA was returned. Unreferenced objects only.
+   */
+  readonly commits: {
+    readonly singleParent: string | null;
+    readonly twoParent: string | null;
   };
 }
 
@@ -1132,14 +1147,22 @@ function commitProblems(
   if (c.parents.length !== parents.length || !c.parents.every((p, i) => p === parents[i])) {
     problems.push('preflight-parents-mismatch');
   }
-  if (c.message !== message) problems.push('preflight-message-mismatch');
-  if (
-    c.authorName !== AUTOMATION_IDENTITY.name ||
-    c.authorEmail !== AUTOMATION_IDENTITY.email ||
-    c.committerName !== AUTOMATION_IDENTITY.name ||
-    c.committerEmail !== AUTOMATION_IDENTITY.email
-  ) {
-    problems.push('preflight-identity-mismatch');
+  if (c.message !== message) {
+    // Classification only: both kinds fail. No other whitespace is ignored.
+    const bare = (text: string): string => text.replace(/\n+$/, '');
+    problems.push(
+      bare(c.message) === bare(message)
+        ? 'preflight-message-trailing-newline-mismatch'
+        : 'preflight-message-mismatch',
+    );
+  }
+  if (c.authorName !== AUTOMATION_IDENTITY.name) problems.push('preflight-author-name-mismatch');
+  if (c.authorEmail !== AUTOMATION_IDENTITY.email) problems.push('preflight-author-email-mismatch');
+  if (c.committerName !== AUTOMATION_IDENTITY.name) {
+    problems.push('preflight-committer-name-mismatch');
+  }
+  if (c.committerEmail !== AUTOMATION_IDENTITY.email) {
+    problems.push('preflight-committer-email-mismatch');
   }
   if (!c.verified) problems.push('preflight-signature-unverified');
   return problems;
@@ -1163,6 +1186,10 @@ export async function runPreflight(
     singleParent: PreflightObjectState;
     twoParent: PreflightObjectState;
   } = { tree: 'not-attempted', singleParent: 'not-attempted', twoParent: 'not-attempted' };
+  const commits: { singleParent: string | null; twoParent: string | null } = {
+    singleParent: null,
+    twoParent: null,
+  };
   const reasons: PreflightReason[] = [];
   const done = (outcome: PreflightResult['outcome']): PreflightResult => ({
     kind: 'readme-health-preflight',
@@ -1170,6 +1197,7 @@ export async function runPreflight(
     reasons: [...new Set(reasons)],
     mainSha,
     objects: { ...objects },
+    commits: { ...commits },
   });
 
   try {
@@ -1212,6 +1240,7 @@ export async function runPreflight(
       reasons.push(single.status === 'rejected' ? 'write-rejected' : 'write-outcome-unknown');
       return done('stopped');
     }
+    commits.singleParent = SHA.test(single.value.sha) ? single.value.sha : null;
     const singleProblems = commitProblems(single.value, mainTree, [main], singleMessage);
     objects.singleParent = singleProblems.length === 0 ? 'created-valid' : 'created-invalid';
     reasons.push(...singleProblems);
@@ -1229,6 +1258,7 @@ export async function runPreflight(
       reasons.push(merge.status === 'rejected' ? 'write-rejected' : 'write-outcome-unknown');
       return done('stopped');
     }
+    commits.twoParent = SHA.test(merge.value.sha) ? merge.value.sha : null;
     const mergeProblems = commitProblems(merge.value, mainTree, parents, mergeMessage);
     objects.twoParent = mergeProblems.length === 0 ? 'created-valid' : 'created-invalid';
     reasons.push(...mergeProblems);
