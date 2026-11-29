@@ -62,10 +62,25 @@ Expected:
 - tree, single-parent and two-parent objects all `created-valid`;
 - no new branch, ref change or PR.
 
-Stop on any other result. In particular, `preflight-identity-mismatch` or
-`preflight-signature-unverified` means that GitHub records `GITHUB_TOKEN`
-commits differently from the executor's expectations. That needs a design
-decision; the checks are never relaxed.
+Stop on any other result. Any `preflight-author-*`,
+`preflight-committer-*`, `preflight-message-*` or
+`preflight-signature-unverified` reason means that GitHub records
+`GITHUB_TOKEN` commits differently from the executor's expectations. That
+needs a design decision; the checks are never relaxed.
+
+The result lists each returned commit object's SHA (or `none`). Inspect a
+reported object read-only, without moving any ref:
+
+```sh
+gh api repos/NuRNYC/playwright-typescript-automation-framework/git/commits/<sha>
+```
+
+Delete the variable as soon as the job has started, so later dispatches stay
+gated off.
+
+> First attempt (2026-11-29, run 46213793701): `failed` with
+> `preflight-message-mismatch` and `preflight-identity-mismatch`, recorded
+> before the per-field diagnostics existed. It is to be repeated with them.
 
 ## 3. Select fresh eligible evidence
 
