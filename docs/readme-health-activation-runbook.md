@@ -1,7 +1,8 @@
 # README health publication: live activation runbook
 
-Status: **executed; closeout pending review** (ADR-0013 section 12, C5E-4;
-the preparation was accepted through PR #63 on 2026-11-29). The planned
+Status: **executed; closeout accepted** (ADR-0013 section 12, C5E-4; the
+preparation was accepted through PR #63 and the closeout through PR #68,
+both on 2026-11-29). Controlled manual publication is complete. The planned
 live checks, steps 1, 2, 4–8, 10 and the explicit paused-gate check of step
 11, passed on 2026-11-29 (see "Observed results" below); steps 7 and 8 each
 needed one body-only recovery run (step 9). Automatic publication is not
@@ -228,8 +229,8 @@ that PR. This is an observation for PR #66, not a guarantee for later PRs.
 The PR-creation setting was enabled manually for step 4 only and restored
 to `false` afterwards. The activation variable is unset.
 
-The remaining checks were observed later on 2026-11-29 and are pending
-maintainer review:
+The remaining checks were observed later on 2026-11-29; the maintainer
+accepted them through PR #68 on 2026-11-29:
 
 | Step                       | Run                    | Observed                                                                                                                            |
 | -------------------------- | ---------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |

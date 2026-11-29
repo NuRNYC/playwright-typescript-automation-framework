@@ -44,15 +44,16 @@
   write permissions and `--activation enabled` behind the still-unset
   activation variable — an object-only preflight mode and the live
   activation runbook) was accepted by the maintainer through PR #63 on
-  2026-11-29, as preparation only. The planned C5E-4 live checks **passed**
-  (2026-11-29, section 12 live-validation records): the object-only
-  preflight, the first publication (PR #66), approved PR CI, a repeat
-  no-op, integrate-main maintenance, newer evidence updating PR #66, the
-  protected merge and its no-op, and an explicit paused-gate check. Two
-  operations stopped after their first write and were completed by a
-  later controlled run. The documentation closeout is **pending
-  maintainer review**. Automatic publication is not approved and stays
-  disabled.
+  2026-11-29, as preparation only. The maintainer accepted the C5E-4
+  closeout through PR #68 on 2026-11-29: controlled manual publication and
+  its planned live checks are **complete** (section 12 live-validation
+  records) — the object-only preflight, the first publication (PR #66),
+  approved PR CI, a repeat no-op, integrate-main maintenance, newer
+  evidence updating PR #66, the protected merge and its no-op, and an
+  explicit paused-gate check. Two operations stopped after their first
+  write and were completed by a later controlled run. A bounded read-only
+  poll remains proposed. C5E-5 automatic publication is not approved and
+  stays disabled.
 - **Date:** 2026-11-28
 - **Scope:** How the README "Test Automation Health" snapshot defined by
   [ADR-0012](0012-readme-test-automation-health.md) may later be refreshed
@@ -1089,7 +1090,7 @@ write permission, the repository-setting change, the activation variable,
 unattributed-changes rule). The limitations above stand. No workflow holds
 a write permission.
 
-### 12. C5E-4: prepared manual activation (implemented, accepted — preparation only; live checks passed, closeout pending review)
+### 12. C5E-4: prepared manual activation (implemented, accepted — controlled manual publication and planned live checks complete)
 
 C5E-4 prepares activation without performing it. After this change the
 publication job holds write permissions and invokes the executor with
@@ -1332,12 +1333,12 @@ publication. The variable is unset and the setting is off.
 > The acceptance covers the recorded observations only; it does not accept
 > those pending checks or approve automatic publication.
 
-> **Live-validation completion record (2026-11-29; pending maintainer
-> review).** Observed facts for the checks the previous record left
-> pending, each from one controlled run. The activation variable was again
-> set only for each enabled dispatch, by the same bounded script, and
-> confirmed unset afterwards; the PR-creation setting stayed `false` and
-> `default_workflow_permissions` stayed `read`.
+> **Live-validation completion record (2026-11-29; closeout accepted by
+> the maintainer through PR #68 on 2026-11-29).** Observed facts for the
+> checks the previous record left pending, each from one controlled run.
+> The activation variable was again set only for each enabled dispatch, by
+> the same bounded script, and confirmed unset afterwards; the PR-creation
+> setting stayed `false` and `default_workflow_permissions` stayed `read`.
 >
 > - **Maintenance — merge written, body update stopped.** After PR #67
 >   advanced `main` to `eed5080c085e8b62c3e51a6cdcf8753f27eb0e34`, run
@@ -1416,6 +1417,11 @@ publication. The variable is unset and the setting is off.
 > is preserved at `1b8b2f7…`; the README snapshot on `main` is pinned to run
 > 46230212359, attempt 1. Automatic publication remains **unapproved and
 > disabled**.
+>
+> The acceptance records that controlled manual publication and its planned
+> live checks are complete. It preserves the partial-run and recovery
+> evidence and the limitations above; it does not approve the proposed
+> polling change, C5E-5 or automatic publication.
 
 ## Consequences
 
