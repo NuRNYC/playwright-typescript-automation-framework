@@ -11,21 +11,21 @@ A **public, independently authored demonstration framework** showcasing maintain
 
 <!-- test-health:start -->
 
-**Historical CI snapshot — manually maintained; does not describe current HEAD.**
+**Historical CI snapshot — refreshed by reviewed pull request; does not describe current HEAD.**
 
 | Source       | Value                                                                                                                                                 |
 | ------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Commit       | `305665bd54df997d7040078e7e57becf83f86b0c`                                                                                                            |
-| CI run       | [46162493309, attempt 1](https://github.com/NuRNYC/playwright-typescript-automation-framework/actions/runs/46162493309/attempts/1) (`push` to `main`) |
-| Completed    | 2026-11-28T16:00:29Z                                                                                                                                  |
+| Commit       | `06df7d08130b21448602e9b1f5cf86bc6a91a7b1`                                                                                                            |
+| CI run       | [46218036022, attempt 1](https://github.com/NuRNYC/playwright-typescript-automation-framework/actions/runs/46218036022/attempts/1) (`push` to `main`) |
+| Completed    | 2026-11-29T02:59:21Z                                                                                                                                  |
 | Gate verdict | `VERIFIED_PASS`, from the ADR-0010 local operator                                                                                                     |
-| Prepared     | 2026-11-28                                                                                                                                            |
+| Prepared     | 2026-11-29                                                                                                                                            |
 
 Unit tests (`node:test`, `checks` job of that run):
 
 | Total | Passed | Failed | Cancelled | Skipped | Todo |
 | ----- | ------ | ------ | --------- | ------- | ---- |
-| 924   | 924    | 0      | 0         | 0       | 0    |
+| 1184  | 1184   | 0      | 0         | 0       | 0    |
 
 Playwright tests (quality summary of that run):
 
@@ -59,10 +59,12 @@ evidence was partial or missing.
   not requirement coverage.
 
 The quality summary itself records no Gate verdict; the verdict above comes
-from the separate ADR-0010 operator. Freshness is not checked automatically:
-a reviewer assesses it when the snapshot is updated by pull request. Counting
-rules, evidence, retention and freshness policy:
+from the separate ADR-0010 operator. Eligibility and freshness were checked by
+the refresh automation and are reassessed by the reviewer of the pull request.
+Counting rules, evidence, retention and freshness policy:
 [ADR-0012](docs/adr/0012-readme-test-automation-health.md).
+
+<!-- test-health-metrics: sha256:c5bdb556bba1648d561ae469a5fa2290f247de10442a188f539beb904261ff94 -->
 
 <!-- test-health:end -->
 
