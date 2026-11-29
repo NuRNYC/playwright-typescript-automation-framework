@@ -60,7 +60,7 @@ job summary and artifact (docs/adr/0012-readme-test-automation-health.md).
   - `scripts/readme-health-publish.ts` (ADR-0013 C5E-3, accepted 2026-11-29) reads
     only `README_HEALTH_PUBLISH_TOKEN`, for README health publication,
     explicit integrate-main maintenance and the object-only preflight
-    (C5E-4, pending review). Writes happen only with `--activation enabled`.
+    (C5E-4 preparation accepted 2026-11-29; live activation pending). Writes happen only with `--activation enabled`.
     In `.github/workflows/readme-health-publish.yml` (manual dispatch only,
     gated by a `publish` input and the `README_HEALTH_PUBLISH` variable, which
     is unset) only the publish step maps the job's `github.token` to it. That

@@ -43,9 +43,10 @@
   and not approved. Section 12 (C5E-4: the prepared activation change — job
   write permissions and `--activation enabled` behind the still-unset
   activation variable — an object-only preflight mode and the live
-  activation runbook) is **implemented and pending maintainer review**.
-  Live validation is pending; the activation variable, the repository
-  setting and automatic publication are not approved.
+  activation runbook) was accepted by the maintainer through PR #63 on
+  2026-11-29, as preparation only. C5E-4 is not complete: live validation,
+  the repository-setting change, setting the activation variable and
+  automatic publication remain **pending** and not approved.
 - **Date:** 2026-11-28
 - **Scope:** How the README "Test Automation Health" snapshot defined by
   [ADR-0012](0012-readme-test-automation-health.md) may later be refreshed
@@ -1082,7 +1083,7 @@ write permission, the repository-setting change, the activation variable,
 unattributed-changes rule). The limitations above stand. No workflow holds
 a write permission.
 
-### 12. C5E-4: prepared manual activation (implemented, pending review)
+### 12. C5E-4: prepared manual activation (implemented, accepted — preparation only; live validation pending)
 
 C5E-4 prepares activation without performing it. After this change the
 publication job holds write permissions and invokes the executor with
@@ -1185,6 +1186,17 @@ everywhere else, along with `workflow_run` publication.
 The ordered live procedure is in
 [the activation runbook](../readme-health-activation-runbook.md).
 Live validation remains **pending**.
+
+**Acceptance (2026-11-29, PR #63).** The maintainer accepted the gated
+manual-publication preparation (the `publish` job's `actions: read`,
+`contents: write` and `pull-requests: write`, `--activation enabled`
+behind the unchanged `main`, `publish: true` and activation-variable gate),
+the object-only preflight with fail-fast validation, and the activation
+runbook. This is preparation only; C5E-4 is **not complete**. Still
+**pending, not approved:** every live validation step of the runbook, the
+repository setting "Allow GitHub Actions to create and approve pull
+requests", setting the `README_HEALTH_PUBLISH` variable, and automatic
+publication. The variable is unset and the setting is off.
 
 ## Consequences
 

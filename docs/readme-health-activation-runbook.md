@@ -1,7 +1,8 @@
 # README health publication: live activation runbook
 
-Status: **prepared, not executed** (ADR-0013 section 12, C5E-4, pending
-review). Every step is a separate maintainer action, taken in order, after
+Status: **prepared, not executed** (ADR-0013 section 12, C5E-4; the
+preparation was accepted through PR #63 on 2026-11-29, and live validation
+is pending). Every step is a separate maintainer action, taken in order, after
 the activation PR is reviewed and merged. Stop at the first unexpected
 result: pause (step 0.3), keep the evidence, and report. Never retry a
 write, patch a step or work around a check.
