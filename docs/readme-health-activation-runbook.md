@@ -88,7 +88,8 @@ gated off.
 > `preflight-committer-email-mismatch`. Object `8d47da3…` showed the bot
 > as author, `GitHub <noreply@github.com>` as committer, verification
 > `valid`, and no final LF. The commit contract was amended accordingly
-> (ADR-0013 section 12, pending review); the preflight is to be repeated
+> (ADR-0013 section 12; accepted through PR #65 on 2026-11-29); the
+> preflight is to be repeated
 > under it. Two-parent behaviour is not yet observed.
 
 ## 3. Select fresh eligible evidence

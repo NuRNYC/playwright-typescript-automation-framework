@@ -1223,7 +1223,8 @@ publication. The variable is unset and the setting is off.
 > validation remains incomplete, the preflight is to be repeated, and no
 > change to the expected identity or message contract is approved.
 
-> **Commit-contract amendment (2026-11-29, C5E-4, pending review).**
+> **Commit-contract amendment (2026-11-29, C5E-4; accepted by the maintainer
+> through PR #65 on 2026-11-29).**
 > Diagnostic preflight run 46216172504 (on `main` at `ac3be00`) failed with
 > `preflight-message-trailing-newline-mismatch`,
 > `preflight-committer-name-mismatch` and
@@ -1264,6 +1265,10 @@ publication. The variable is unset and the setting is off.
 > timeout of about three minutes (about 02:34Z) and then confirmed unset.
 > No other publication run occurred in that interval; the workflow's run
 > history shows only runs 46213036084, 46213793701 and 46216172504.
+>
+> The acceptance covers this commit contract only. Live verification of
+> two-parent API commits, a passing preflight under the amended contract,
+> and every publication validation step of the runbook remain **pending**.
 
 ## Consequences
 
