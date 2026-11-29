@@ -1,13 +1,15 @@
 /**
- * README health publication executor (ADR-0013, Phase C5E-2). DISABLED.
+ * README health publication executor (ADR-0013, Phases C5E-2 and C5E-3).
  *
- *   runPublication(request, deps) -> Promise<PublicationResult>
+ *   runPublication(request, deps) -> Promise<PublicationResult>   routine refresh
+ *   runMaintenance(request, deps) -> Promise<PublicationResult>   explicit integrate-main
  *
- * Credential model: option A, the workflow `GITHUB_TOKEN`. This module is
- * not wired into any workflow or entry script, no job holds a write
- * permission, and it performs no write unless the caller passes
- * `activation: 'enabled'`. With any other value it reads, evaluates and
- * plans, then returns `disabled` with the planned step kinds.
+ * Credential model: option A, the workflow `GITHUB_TOKEN`. It performs no
+ * write unless the caller passes `activation: 'enabled'`; with any other
+ * value it reads, evaluates and plans, then returns `disabled` with the
+ * planned step kinds. The entry script `scripts/readme-health-publish.ts`
+ * and the manual-only workflow currently pass `disabled` with read-only
+ * permissions (ADR-0013 section 11).
  *
  * Order of work:
  *
@@ -18,18 +20,26 @@
  *    the requested run and attempt, a validated source SHA and a metric
  *    digest in the proposed section.
  * 3. Read the automation branch, its complete history against `main`
- *    (`main...branch`, a linear first-parent chain from the merge base,
- *    files of every refresh commit), its README and the merge-base README,
- *    every pull request for the branch, and — when an open PR's marker
- *    names an older head — validated continuity from that head.
+ *    (`main...branch`: duplicate-free, one first-parent chain ending at the
+ *    exact head, whose first parent and every merge's second parent are
+ *    verified reachable from the pinned `main` tip; files of every refresh
+ *    commit), its README and the merge-base README, every pull request for
+ *    the branch, and — when an open PR's marker names an older head that
+ *    occurs in that validated history — continuity from that head.
  * 4. Hand that state to the accepted C5E-1 planner, which reconstructs the
  *    expected README from the CURRENT main README (only the marked section
  *    replaced, so badges and all other bytes are preserved) and compares the
  *    published section with the freshly rendered one — not with its digest
  *    comment alone.
  * 5. Execute only the planner's step kinds, with these limits:
- *    - Any plan that needs a merge of `main` stops with
- *      `maintenance-required` before writing; no merge is ever made.
+ *    - Routine publication never merges: a plan that needs a merge of `main`
+ *      stops with `maintenance-required`. Only `runMaintenance` builds the
+ *      narrow three-way merge (ADR-0013 section 11): `main`'s section must
+ *      equal the merge base's, the merged README is `main`'s with the
+ *      verified branch section, the merged tree is `main`'s with only
+ *      `README.md` replaced, and the commit has parents
+ *      `[expected branch head, pinned main tip]`. `POST /merges` is never
+ *      used.
  *    - Content already on an unmerged branch that a write builds on is
  *      re-verified first: the branch section must equal a section freshly
  *      rendered from evidence for its RECORDED source (`renderSource`),
@@ -70,7 +80,12 @@
  */
 import { createHash } from 'node:crypto';
 
-import { locateSection, parseMetricsDigest, renderReadmeSection } from './readme-health.ts';
+import {
+  locateSection,
+  parseMetricsDigest,
+  renderReadmeSection,
+  replaceSection,
+} from './readme-health.ts';
 import { evidenceProblems, type Ancestry } from './refresh-decision.ts';
 import {
   parseDryRunReport,
@@ -104,6 +119,7 @@ import {
 import type {
   ComparedCommit,
   CommitComparison,
+  CreatedCommit,
   PublicationReads,
   PublicationWrites,
   TreeEntry,
@@ -118,6 +134,10 @@ export const EXECUTOR_REASONS = [
   'evaluation-invalid',
   'state-unavailable',
   'branch-history-not-linear',
+  'branch-base-not-on-main',
+  'branch-ancestry-unknown',
+  'maintenance-conflict',
+  'maintenance-readme-invalid',
   'branch-commit-unverified',
   'recorded-source-unverifiable',
   'recorded-section-mismatch',
@@ -138,6 +158,14 @@ export interface PublicationRequest {
   readonly runId: number;
   readonly runAttempt: number;
   /** `YYYY-MM-DD` shown in the section; no clock is read. */
+  readonly preparedOn: string;
+  /** The explicit switch. Anything other than `enabled` performs no write. */
+  readonly activation: 'enabled' | 'disabled';
+}
+
+/** Explicit integrate-main maintenance of the existing refresh PR. No candidate. */
+export interface MaintenanceRequest {
+  /** `YYYY-MM-DD` for re-rendering the recorded source; no clock is read. */
   readonly preparedOn: string;
   /** The explicit switch. Anything other than `enabled` performs no write. */
   readonly activation: 'enabled' | 'disabled';
@@ -172,15 +200,19 @@ export interface PublicationDeps {
   readonly repository: string;
 }
 
+export type PublicationMode = 'publish' | 'integrate-main';
+
 export interface PublicationResult {
   readonly kind: 'readme-health-publication';
+  readonly mode: PublicationMode;
   readonly outcome: 'published' | 'no-op' | 'stopped' | 'disabled';
   readonly reasons: readonly (PlanReason | ExecutorReason)[];
+  /** The evaluated candidate (publish) or the recorded source (maintenance); null when none. */
   readonly candidate: {
     readonly runId: number;
     readonly runAttempt: number;
     readonly sourceSha: string | null;
-  };
+  } | null;
   readonly plannedSteps: readonly StepKind[];
   readonly completedSteps: readonly StepKind[];
   /** Set when a write's response was ambiguous: what a fresh read showed. */
@@ -321,14 +353,35 @@ function need<T>(r: { status: 'ok'; value: T } | { status: 'failed' }): T {
   return r.value;
 }
 
-/** Commits must form one first-parent chain from `from` to `to`. */
-function linear(commits: readonly ComparedCommit[], from: string, to: string): boolean {
-  let previous = from;
-  for (const commit of commits) {
-    if (commit.parents[0] !== previous) return false;
-    previous = commit.sha;
+/**
+ * The listed commits form one duplicate-free first-parent chain ending at
+ * `head`: each commit's first parent is the previous listed commit. The
+ * first commit's own first parent is returned for an explicit ancestry
+ * check against `main`; it is never assumed to be on `main` merely because
+ * it is unlisted. An empty list is valid only when the merge base is `head`.
+ */
+function firstParentChain(
+  commits: readonly ComparedCommit[],
+  mergeBase: string,
+  head: string,
+): { readonly ok: true; readonly base: string | null } | { readonly ok: false } {
+  if (commits.length === 0) return mergeBase === head ? { ok: true, base: null } : { ok: false };
+  const listed = new Set(commits.map((c) => c.sha));
+  if (listed.size !== commits.length) return { ok: false };
+  const first = commits[0];
+  const base = first?.parents[0];
+  if (first === undefined || base === undefined || listed.has(base)) return { ok: false };
+  for (let i = 1; i < commits.length; i++) {
+    if (commits[i]?.parents[0] !== commits[i - 1]?.sha) return { ok: false };
   }
-  return previous === to;
+  return commits[commits.length - 1]?.sha === head ? { ok: true, base } : { ok: false };
+}
+
+/** Whether `sha` is reachable from the pinned `main` tip; unknown ancestry stops. */
+async function onMain(reads: PublicationReads, sha: string, mainSha: string): Promise<boolean> {
+  const a = await reads.ancestry(sha, mainSha);
+  if (a.status !== 'ok') throw new Stop('branch-ancestry-unknown');
+  return a.value.relation === 'identical' || a.value.relation === 'head-is-ancestor';
 }
 
 interface GatheredHistory {
@@ -352,11 +405,9 @@ async function history(
       files = listed.status === 'ok' && listed.value.complete ? listed.value.files : null;
       if (files === null) complete = false;
     } else if (c.parents.length === 2 && c.parents[1] !== undefined) {
-      const a = await reads.ancestry(c.parents[1], mainSha);
-      secondParentOnMain =
-        a.status === 'ok'
-          ? a.value.relation === 'head-is-ancestor' || a.value.relation === 'identical'
-          : null;
+      if (c.parents[0] === c.parents[1]) throw new Stop('branch-history-not-linear');
+      // Checked against the pinned main tip; unknown ancestry stops.
+      secondParentOnMain = await onMain(reads, c.parents[1], mainSha);
     }
     commits.push({
       sha: c.sha,
@@ -446,12 +497,40 @@ interface Expected {
   } | null;
 }
 
-export async function runPublication(
+/** Routine publication of one evaluated candidate. Never merges `main`. */
+export function runPublication(
   request: PublicationRequest,
+  deps: PublicationDeps,
+): Promise<PublicationResult> {
+  return execute({ mode: 'publish', ...request }, deps);
+}
+
+/**
+ * Explicit, operator-requested integrate-main maintenance of the existing
+ * refresh PR (ADR-0013 section 11). Evaluates no new candidate; the recorded
+ * source is re-verified instead. Never invoked by routine publication.
+ */
+export function runMaintenance(
+  request: MaintenanceRequest,
+  deps: PublicationDeps,
+): Promise<PublicationResult> {
+  return execute(
+    { mode: 'integrate-main', preparedOn: request.preparedOn, activation: request.activation },
+    deps,
+  );
+}
+
+type InternalRequest =
+  | ({ readonly mode: 'publish' } & PublicationRequest)
+  | ({ readonly mode: 'integrate-main' } & MaintenanceRequest);
+
+async function execute(
+  request: InternalRequest,
   deps: PublicationDeps,
 ): Promise<PublicationResult> {
   const { reads, writes } = deps;
   let candidateSha: string | null = null;
+  let resultCandidate: PublicationResult['candidate'] = null;
   let planned: StepKind[] = [];
   const completed: StepKind[] = [];
   let reconciliation: PublicationResult['reconciliation'] = null;
@@ -461,9 +540,13 @@ export async function runPublication(
     reasons: readonly (PlanReason | ExecutorReason)[],
   ): PublicationResult => ({
     kind: 'readme-health-publication',
+    mode: request.mode,
     outcome,
     reasons,
-    candidate: { runId: request.runId, runAttempt: request.runAttempt, sourceSha: candidateSha },
+    candidate:
+      request.mode === 'publish'
+        ? { runId: request.runId, runAttempt: request.runAttempt, sourceSha: candidateSha }
+        : resultCandidate,
     plannedSteps: planned,
     completedSteps: [...completed],
     reconciliation,
@@ -475,34 +558,33 @@ export async function runPublication(
     if (!SHA.test(mainSha)) throw new Stop('state-unavailable');
     const mainReadme = need(await reads.readme(mainSha));
 
-    // 2. Evidence and proposal, re-validated independently of the evaluator.
-    const report = await deps.evaluate({
-      runId: request.runId,
-      runAttempt: request.runAttempt,
-      preparedOn: request.preparedOn,
-      mainReadme,
-    });
-    const checked = parseDryRunReport(serializeDryRunReport(report));
-    if (
-      checked === undefined ||
-      checked.candidate.runId !== request.runId ||
-      checked.candidate.runAttempt !== request.runAttempt
-    ) {
-      throw new Stop('evaluation-invalid');
+    // 2. Evidence and proposal (publish only), re-validated independently of
+    //    the evaluator. Maintenance evaluates no new candidate.
+    let checked: DryRunReport | undefined;
+    let digest: string | undefined;
+    if (request.mode === 'publish') {
+      const report = await deps.evaluate({
+        runId: request.runId,
+        runAttempt: request.runAttempt,
+        preparedOn: request.preparedOn,
+        mainReadme,
+      });
+      checked = parseDryRunReport(serializeDryRunReport(report));
+      if (
+        checked === undefined ||
+        checked.candidate.runId !== request.runId ||
+        checked.candidate.runAttempt !== request.runAttempt
+      ) {
+        throw new Stop('evaluation-invalid');
+      }
+      candidateSha = checked.candidate.sourceSha;
+      digest =
+        checked.proposedSection === null ? undefined : parseMetricsDigest(checked.proposedSection);
+      if (checked.action === 'refresh' && (candidateSha === null || digest === undefined)) {
+        throw new Stop('evaluation-invalid');
+      }
     }
-    candidateSha = checked.candidate.sourceSha;
-    const refresh = checked.action === 'refresh';
-    const digest =
-      checked.proposedSection === null ? undefined : parseMetricsDigest(checked.proposedSection);
-    if (refresh && (candidateSha === null || digest === undefined)) {
-      throw new Stop('evaluation-invalid');
-    }
-    const candidate: PublicationSource = {
-      runId: request.runId,
-      runAttempt: request.runAttempt,
-      sourceSha: candidateSha ?? ZERO_SHA,
-      metricsDigest: digest ?? ZERO_DIGEST,
-    };
+    const refresh = checked?.action === 'refresh';
 
     // 3. Branch, history, README bytes and pull requests.
     const branchSha = need(await reads.branchTip());
@@ -512,9 +594,13 @@ export async function runPublication(
     let verified = true;
     if (branchSha !== null) {
       const cmp = need(await reads.compareCommits(mainSha, branchSha));
-      // Oldest first, one first-parent chain from the merge base to the head.
-      if (cmp.complete && !linear(cmp.commits, cmp.mergeBaseSha, branchSha)) {
-        throw new Stop('branch-history-not-linear');
+      // Incomplete history reaches the planner as incomplete and stops there.
+      if (cmp.complete) {
+        const chain = firstParentChain(cmp.commits, cmp.mergeBaseSha, branchSha);
+        if (!chain.ok) throw new Stop('branch-history-not-linear');
+        if (chain.base !== null && !(await onMain(reads, chain.base, mainSha))) {
+          throw new Stop('branch-base-not-on-main');
+        }
       }
       const h = await history(reads, cmp, mainSha);
       verified = h.verified;
@@ -539,21 +625,16 @@ export async function runPublication(
     const open = pulls.filter((p) => p.state === 'open');
     const marker =
       open.length === 1 && open[0] !== undefined ? parsePrMarker(open[0].body) : undefined;
-    if (branch !== null && marker !== undefined && marker.head !== branch.sha) {
-      const c = await reads.compareCommits(marker.head, branch.sha);
-      if (
-        c.status === 'ok' &&
-        c.value.status === 'ahead' &&
-        c.value.mergeBaseSha === marker.head &&
-        linear(c.value.commits, marker.head, branch.sha)
-      ) {
-        const h = await history(reads, c.value, mainSha);
-        verified = verified && h.verified;
+    // Continuity comes only from the validated first-parent history; a
+    // marker head outside it is never inferred (the planner then stops).
+    if (branch?.complete === true && marker !== undefined && marker.head !== branch.sha) {
+      const index = branch.commits.findIndex((c) => c.sha === marker.head);
+      if (index !== -1) {
         continuity = {
           from: marker.head,
           to: branch.sha,
-          complete: h.complete,
-          commits: h.commits,
+          complete: true,
+          commits: branch.commits.slice(index + 1),
         };
       }
     }
@@ -561,15 +642,40 @@ export async function runPublication(
     // Ordering against the branch's latest recorded source.
     let candidateVsBranchSource: Ancestry | 'none' = 'none';
     const recorded = branch === null ? undefined : latestSource(branch.commits);
+    const candidate: PublicationSource =
+      request.mode === 'publish'
+        ? {
+            runId: request.runId,
+            runAttempt: request.runAttempt,
+            sourceSha: candidateSha ?? ZERO_SHA,
+            metricsDigest: digest ?? ZERO_DIGEST,
+          }
+        : (recorded ?? {
+            runId: 1,
+            runAttempt: 1,
+            sourceSha: ZERO_SHA,
+            metricsDigest: ZERO_DIGEST,
+          });
+    if (request.mode === 'integrate-main' && recorded !== undefined) {
+      resultCandidate = {
+        runId: recorded.runId,
+        runAttempt: recorded.runAttempt,
+        sourceSha: recorded.sourceSha,
+      };
+    }
     if (refresh && recorded !== undefined) {
       candidateVsBranchSource = await relationTo(reads, candidate.sourceSha, recorded.sourceSha);
     }
 
     // 4. The accepted planner.
     const plan: PublicationPlan = planPublication({
-      decision: { action: checked.action, reasons: checked.reasons },
+      decision:
+        checked === undefined
+          ? { action: 'no-op', reasons: [] }
+          : { action: checked.action, reasons: checked.reasons },
       candidate,
-      proposedSection: refresh ? checked.proposedSection : null,
+      proposedSection: refresh ? (checked?.proposedSection ?? null) : null,
+      ...(request.mode === 'integrate-main' ? { maintenance: 'integrate-main' as const } : {}),
       main: { sha: mainSha, readme: mainReadme },
       branch,
       pulls,
@@ -590,9 +696,23 @@ export async function runPublication(
           : plan.reasons,
       );
     }
-    // Integrating main needs a merge: never automated in this phase.
-    if (plan.steps.some((s) => s.kind === 'merge-main')) {
+    // Routine publication never merges main; only explicit maintenance does,
+    // and maintenance executes nothing but its merge and body update.
+    if (request.mode === 'publish' && plan.steps.some((s) => s.kind === 'merge-main')) {
       return result('stopped', ['maintenance-required']);
+    }
+    // Maintenance runs its merge plus body update, or (after a lost body
+    // update) the planner's continuity-based body repair; nothing else.
+    if (
+      request.mode === 'integrate-main' &&
+      !['merge-main,update-pr-body', 'update-pr-body'].includes(planned.join(','))
+    ) {
+      return result('stopped', ['plan-not-executable']);
+    }
+    // Conflicts and invalid README states are refused before any write, and
+    // also while publication is disabled.
+    if (request.mode === 'integrate-main' && branch !== null && planned[0] === 'merge-main') {
+      mergedReadme(mainReadme, branch.mergeBaseReadme, branch.readme);
     }
     // Content already on the branch that a write builds on (a newer commit on
     // top of it, or a PR-body repair pointing at it) is re-verified against
@@ -605,7 +725,7 @@ export async function runPublication(
     ) {
       const fresh =
         refresh && sameSource(recorded, candidate)
-          ? checked.proposedSection
+          ? (checked?.proposedSection ?? null)
           : await deps.renderSource(recorded, request.preparedOn);
       if (fresh === null) return result('stopped', ['recorded-source-unverifiable']);
       const published = locateSection(branch.readme);
@@ -635,9 +755,14 @@ export async function runPublication(
         body: current.body,
       };
     }
+    // The run whose newest attempt must not change: the candidate, or (for
+    // maintenance) the recorded source.
+    const attemptOf = request.mode === 'publish' ? request : candidate;
     const revalidate = async (): Promise<void> => {
-      const now = await observe(reads, request.runId);
-      if (now.latestAttempt !== request.runAttempt) throw new Stop('candidate-attempt-superseded');
+      const now = await observe(reads, attemptOf.runId);
+      if (now.latestAttempt !== attemptOf.runAttempt) {
+        throw new Stop('candidate-attempt-superseded');
+      }
       const openNow = now.open;
       const prOk =
         expected.openPr === null
@@ -734,15 +859,7 @@ export async function runPublication(
           if (c.status === 'unknown') ambiguous(step.kind, 'unknown');
           if (
             c.status !== 'ok' ||
-            c.value.tree !== t.value.sha ||
-            c.value.parents.length !== 1 ||
-            c.value.parents[0] !== parent ||
-            c.value.message !== step.message ||
-            c.value.authorName !== AUTOMATION_IDENTITY.name ||
-            c.value.authorEmail !== AUTOMATION_IDENTITY.email ||
-            c.value.committerName !== AUTOMATION_IDENTITY.name ||
-            c.value.committerEmail !== AUTOMATION_IDENTITY.email ||
-            !c.value.verified
+            !createdAsExpected(c.value, t.value.sha, [parent], step.message)
           ) {
             // The commit exists but is unreferenced: the branch is not moved.
             throw new Stop('created-object-unexpected');
@@ -812,9 +929,52 @@ export async function runPublication(
           expected.openPr = { ...expected.openPr, body: w.value.body };
           break;
         }
-        case 'merge-main':
-          // Unreachable: refused above. Kept explicit so no merge path exists.
-          throw new Stop('maintenance-required');
+        case 'merge-main': {
+          // Only explicit maintenance reaches here; routine plans were refused above.
+          if (request.mode !== 'integrate-main') throw new Stop('maintenance-required');
+          if (
+            branch === null ||
+            step.branchSha !== branch.sha ||
+            step.branchSha !== expected.branchSha ||
+            step.mainSha !== expected.mainSha
+          ) {
+            throw new Stop('plan-not-executable');
+          }
+          const readme = mergedReadme(mainReadme, branch.mergeBaseReadme, branch.readme);
+          const mainTree = need(await reads.commitTree(step.mainSha));
+          const mainEntries = need(await reads.tree(mainTree));
+          const mainReadmeEntry = mainEntries.filter((e) => e.path === README_PATH);
+          if (
+            mainReadmeEntry.length !== 1 ||
+            mainReadmeEntry[0]?.mode !== '100644' ||
+            mainReadmeEntry[0].type !== 'blob'
+          ) {
+            throw new Stop('maintenance-readme-invalid');
+          }
+
+          await revalidate();
+          const t = await writes.createTree(mainTree, readme);
+          if (t.status === 'rejected') throw new Stop('write-rejected');
+          if (t.status === 'unknown') ambiguous(step.kind, 'unknown');
+          if (t.status !== 'ok' || !treeMatches(mainEntries, t.value.entries, readme)) {
+            throw new Stop('created-object-unexpected');
+          }
+
+          await revalidate();
+          const parents = [step.branchSha, step.mainSha] as const;
+          const c = await writes.createMergeCommit(step.message, t.value.sha, parents);
+          if (c.status === 'rejected') throw new Stop('write-rejected');
+          if (c.status === 'unknown') ambiguous(step.kind, 'unknown');
+          if (
+            c.status !== 'ok' ||
+            !createdAsExpected(c.value, t.value.sha, parents, step.message)
+          ) {
+            // The merge commit exists but is unreferenced: the branch is not moved.
+            throw new Stop('created-object-unexpected');
+          }
+          await moveBranch(step.kind, step.branchSha, c.value.sha);
+          break;
+        }
       }
       completed.push(step.kind);
     }
@@ -846,6 +1006,42 @@ function treeMatches(
     }
   }
   return true;
+}
+
+/** A created commit has exactly the tree, ordered parents, message and identity indicators. */
+function createdAsExpected(
+  c: CreatedCommit,
+  tree: string,
+  parents: readonly string[],
+  message: string,
+): boolean {
+  return (
+    c.tree === tree &&
+    c.parents.length === parents.length &&
+    c.parents.every((p, i) => p === parents[i]) &&
+    c.message === message &&
+    c.authorName === AUTOMATION_IDENTITY.name &&
+    c.authorEmail === AUTOMATION_IDENTITY.email &&
+    c.committerName === AUTOMATION_IDENTITY.name &&
+    c.committerEmail === AUTOMATION_IDENTITY.email &&
+    c.verified
+  );
+}
+
+/**
+ * The narrow three-way merge of the README: `main`'s section must equal the
+ * merge base's byte for byte (otherwise `main` changed it too: a conflict),
+ * and the result is `main`'s README with the branch's verified section.
+ */
+function mergedReadme(main: string, mergeBase: string, branch: string): string {
+  const m = locateSection(main);
+  const b = locateSection(mergeBase);
+  const br = locateSection(branch);
+  if (!m.ok || !b.ok || !br.ok) throw new Stop('maintenance-readme-invalid');
+  if (m.section !== b.section) throw new Stop('maintenance-conflict');
+  const merged = replaceSection(main, br.section);
+  if (!merged.ok) throw new Stop('maintenance-readme-invalid');
+  return merged.text;
 }
 
 function pullMatches(p: PullState, head: string, body: string): boolean {

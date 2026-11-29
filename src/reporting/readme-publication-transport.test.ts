@@ -326,20 +326,90 @@ test('the token is sent only to the API origin', async () => {
  * Not activated
  * ------------------------------------------------------------------ */
 
-test('no workflow wires publication or grants a write permission', () => {
+test('merge commits take exactly two distinct validated parents, in order, on the same endpoint', async () => {
+  const { t, sends } = setup(undefined, (_request, path) =>
+    path === '/git/commits'
+      ? json({ ...gitCommit(C, T, A), parents: [{ sha: A }, { sha: B }] }, 201)
+      : undefined,
+  );
+  const r = await t.writes.createMergeCommit('merge', T, [A, B]);
+  assert.equal(r.status, 'ok');
+  assert.deepEqual(r.status === 'ok' ? r.value.parents : [], [A, B]);
+  assert.equal(sends.length, 1);
+  assert.equal(sends[0]?.method, 'POST');
+  assert.equal(sends[0]?.url, `${PREFIX}/git/commits`);
+  // No author, committer or signature fields.
+  assert.deepEqual(JSON.parse(sends[0]?.body ?? ''), {
+    message: 'merge',
+    tree: T,
+    parents: [A, B],
+  });
+
+  for (const parents of [[A, A], [A, 'main'], ['HEAD', B], [A], [A, B, C]]) {
+    const before: number = sends.length;
+    const refused = await t.writes.createMergeCommit(
+      'merge',
+      T,
+      parents as unknown as readonly [string, string],
+    );
+    assert.equal(refused.status, 'rejected', JSON.stringify(parents));
+    assert.equal(sends.length, before, 'no request');
+  }
+  assert.equal((await t.writes.createMergeCommit('merge', 'tree', [A, B])).status, 'rejected');
+});
+
+test('single-parent commits stay single-parent', async () => {
+  const { t, sends } = setup(undefined, () => json(gitCommit(C, T, A), 201));
+  await t.writes.createCommit('m', T, A);
+  assert.deepEqual((JSON.parse(sends[0]?.body ?? '') as { parents: string[] }).parents, [A]);
+});
+
+/* ------------------------------------------------------------------ *
+ * Not armed (C5E-3: wiring permitted, enabled publication and writes not)
+ * ------------------------------------------------------------------ */
+
+const codeOf = (text: string): string =>
+  text
+    .split('\n')
+    .filter((line) => !/^\s*#/.test(line))
+    .join('\n');
+
+test('no workflow grants a write permission or enables publication', () => {
   const dir = resolve('.github/workflows');
   for (const name of readdirSync(dir)) {
-    const text = readFileSync(resolve(dir, name), 'utf8');
-    assert.ok(!text.includes('readme-publication'), `${name} references publication`);
+    const text = codeOf(readFileSync(resolve(dir, name), 'utf8'));
     assert.ok(!/contents:\s*write/.test(text), `${name} grants contents: write`);
     assert.ok(!/pull-requests:\s*write/.test(text), `${name} grants pull-requests: write`);
     assert.ok(!/write-all/.test(text), `${name} grants write-all`);
+    assert.ok(!/--activation\s+enabled/.test(text), `${name} enables publication`);
+    // Only the manual-only publication workflow may wire publication.
+    if (name !== 'readme-health-publish.yml') {
+      assert.ok(!text.includes('readme-health-publish'), `${name} wires publication`);
+      assert.ok(!text.includes('README_HEALTH_PUBLISH'), `${name} maps the publication token`);
+    }
   }
 });
 
-test('no entry script reads a publication token', () => {
+test('only the publication entry scripts wire publication', () => {
   for (const name of readdirSync(resolve('scripts'))) {
     const text = readFileSync(resolve('scripts', name), 'utf8');
-    assert.ok(!text.includes('readme-publication'), `${name} wires publication`);
+    const wires = text.includes('readme-publication');
+    assert.equal(
+      wires,
+      name === 'readme-health-publish.ts' || name === 'readme-health-publish-summary.ts',
+      name,
+    );
+    if (name !== 'readme-health-publish.ts') {
+      assert.ok(!text.includes('README_HEALTH_PUBLISH_TOKEN'), `${name} reads the token`);
+    }
   }
+});
+
+test('the publication entry script reads exactly one environment variable', () => {
+  const text = readFileSync(resolve('scripts/readme-health-publish.ts'), 'utf8');
+  assert.deepEqual(text.match(/process\.env\.[A-Z_]+/g), [
+    'process.env.README_HEALTH_PUBLISH_TOKEN',
+  ]);
+  assert.ok(!/process\.env\[/.test(text));
+  assert.ok(!/--activation enabled/.test(codeOf(text).replace(/^\s*\*.*$/gm, '')));
 });
