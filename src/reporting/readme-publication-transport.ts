@@ -83,7 +83,10 @@ export interface ComparedCommit {
   readonly committerName: string;
   readonly committerEmail: string;
   readonly message: string;
-  /** GitHub's signature verification flag: a consistency indicator only. */
+  /**
+   * GitHub's signature verification: true only for `verified: true` with
+   * reason `valid` (ADR-0013 section 12). A consistency indicator only.
+   */
   readonly verified: boolean;
 }
 
@@ -245,6 +248,11 @@ function filePaths(raw: unknown): string[] | undefined {
   return [...paths].sort();
 }
 
+/** Verified only with `verified: true` AND reason `valid`; anything else is not. */
+function verifiedValid(value: unknown): boolean {
+  return isRec(value) && value.verified === true && value.reason === 'valid';
+}
+
 function person(value: unknown): { name: string; email: string } | undefined {
   if (!isRec(value) || typeof value.name !== 'string' || typeof value.email !== 'string') {
     return undefined;
@@ -276,7 +284,7 @@ function listedCommit(value: unknown): ComparedCommit | undefined {
     committerName: committer.name,
     committerEmail: committer.email,
     message,
-    verified: isRec(verification) && verification.verified === true,
+    verified: verifiedValid(verification),
   };
 }
 
@@ -300,7 +308,7 @@ function gitCommit(value: unknown): CreatedCommit | undefined {
     committerName: committer.name,
     committerEmail: committer.email,
     message: value.message,
-    verified: isRec(verification) && verification.verified === true,
+    verified: verifiedValid(verification),
   };
 }
 

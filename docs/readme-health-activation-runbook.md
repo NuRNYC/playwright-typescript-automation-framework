@@ -80,7 +80,16 @@ gated off.
 
 > First attempt (2026-11-29, run 46213793701): `failed` with
 > `preflight-message-mismatch` and `preflight-identity-mismatch`, recorded
-> before the per-field diagnostics existed. It is to be repeated with them.
+> before the per-field diagnostics existed.
+>
+> Second attempt (2026-11-29, run 46216172504): `failed` with
+> `preflight-message-trailing-newline-mismatch`,
+> `preflight-committer-name-mismatch` and
+> `preflight-committer-email-mismatch`. Object `8d47da3…` showed the bot
+> as author, `GitHub <noreply@github.com>` as committer, verification
+> `valid`, and no final LF. The commit contract was amended accordingly
+> (ADR-0013 section 12, pending review); the preflight is to be repeated
+> under it. Two-parent behaviour is not yet observed.
 
 ## 3. Select fresh eligible evidence
 
@@ -100,8 +109,10 @@ Expected:
 - outcome `published`, with steps `create-branch`, `commit-section` and
   `open-pr`;
 - one branch `automation/readme-test-health` with one README-only commit;
-- that commit's author and committer are `github-actions[bot]`, and it is
-  verified;
+- that commit's author is `github-actions[bot]`
+  (`41898282+github-actions[bot]@users.noreply.github.com`), its committer
+  is `GitHub` (`noreply@github.com`), and its verification is `verified`
+  with reason `valid`;
 - the badge row and every byte outside the markers are unchanged;
 - one PR whose marker names the source and head.
 

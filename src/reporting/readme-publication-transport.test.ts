@@ -68,7 +68,7 @@ function listed(sha: string, parent: string, verified = true) {
       author: { name: 'github-actions[bot]', email: 'bot@example.invalid' },
       committer: { name: 'github-actions[bot]', email: 'bot@example.invalid' },
       message: 'docs: refresh',
-      verification: { verified },
+      verification: { verified, reason: verified ? 'valid' : 'unsigned' },
     },
   };
 }
@@ -81,7 +81,7 @@ function gitCommit(sha: string, tree: string, parent: string) {
     author: { name: 'github-actions[bot]', email: 'bot@example.invalid' },
     committer: { name: 'github-actions[bot]', email: 'bot@example.invalid' },
     message: 'm',
-    verification: { verified: true },
+    verification: { verified: true, reason: 'valid' },
   };
 }
 
@@ -422,4 +422,41 @@ test('the publication entry script reads exactly one environment variable', () =
   ]);
   assert.ok(!/process\.env\[/.test(text));
   assert.ok(!/--activation enabled/.test(codeOf(text).replace(/^\s*\*.*$/gm, '')));
+});
+
+test('verification counts only verified: true with reason valid', async () => {
+  const cases: [unknown, boolean][] = [
+    [{ verified: true, reason: 'valid' }, true],
+    [{ verified: true, reason: 'unknown_key' }, false],
+    [{ verified: true }, false],
+    [{ verified: false, reason: 'valid' }, false],
+    [{ verified: 'true', reason: 'valid' }, false],
+    [null, false],
+  ];
+  for (const [verification, expected] of cases) {
+    const listedBody = {
+      status: 'ahead',
+      base_commit: { sha: A },
+      merge_base_commit: { sha: A },
+      total_commits: 1,
+      commits: [{ ...listed(B, A), commit: { ...listed(B, A).commit, verification } }],
+      files: [{ filename: 'README.md', status: 'modified' }],
+    };
+    const { t } = setup(
+      (p) => (p.startsWith(`/compare/${A}...${B}`) ? json(listedBody) : undefined),
+      () => json({ ...gitCommit(C, T, A), verification }, 201),
+    );
+    const cmp = await t.reads.compareCommits(A, B);
+    assert.equal(
+      cmp.status === 'ok' && cmp.value.commits[0]?.verified,
+      expected,
+      JSON.stringify(verification),
+    );
+    const created = await t.writes.createCommit('m', T, A);
+    assert.equal(
+      created.status === 'ok' && created.value.verified,
+      expected,
+      JSON.stringify(verification),
+    );
+  }
 });
