@@ -8,12 +8,17 @@
  *   README_HEALTH_PUBLISH_TOKEN=… node scripts/readme-health-publish.ts \
  *     --mode integrate-main --prepared-on <YYYY-MM-DD> --activation <enabled|disabled>
  *
+ *   README_HEALTH_PUBLISH_TOKEN=… node scripts/readme-health-publish.ts \
+ *     --mode preflight --activation <enabled|disabled>
+ *
  * The thin shell around `src/reporting/readme-publication-cli.ts`, which
  * validates the arguments before any network access, wires the accepted
  * executor, evaluator, recorded-source renderer and transport, and returns
  * one aggregate JSON result (printed to standard output). Only
- * `--activation enabled` permits writes; the manual-only workflow passes
- * `disabled` and holds read-only permissions (ADR-0013 section 11).
+ * `--activation enabled` permits writes. The manual-only workflow passes
+ * `enabled` from a job that runs only when its activation variable is set
+ * (ADR-0013 sections 11 and 12). `preflight` creates unreferenced objects
+ * only and never touches a ref or pull request.
  * Exit codes: 0 result printed (whatever the outcome), 1 token missing or
  * internal error, 2 usage error.
  *

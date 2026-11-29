@@ -8,14 +8,18 @@ import assert from 'node:assert/strict';
 
 import {
   MAX_RESULT_BYTES,
+  parsePreflightResult,
   parsePublicationResult,
   parsePublishArgs,
+  renderPreflightSummary,
   renderPublicationSummary,
   runPublishCommand,
   type CommandAdapters,
 } from './readme-publication-cli.ts';
 import {
+  serializePreflightResult,
   serializePublicationResult,
+  type PreflightResult,
   type PublicationResult,
 } from './readme-publication-executor.ts';
 import type { HttpResult } from './verdict-cli.ts';
@@ -340,4 +344,98 @@ test('contradictory documents are refused', () => {
   for (const [name, overrides] of refused) {
     assert.equal(parsePublicationResult(doc(overrides)), undefined, name);
   }
+});
+
+/* ------------------------------------------------------------------ *
+ * C5E-4: preflight mode
+ * ------------------------------------------------------------------ */
+
+test('preflight takes only --mode and --activation', () => {
+  assert.deepEqual(parsePublishArgs(['--mode', 'preflight', '--activation', 'enabled']), {
+    mode: 'preflight',
+    activation: 'enabled',
+  });
+  for (const bad of [
+    ['--mode', 'preflight'],
+    ['--mode', 'preflight', '--activation', 'enabled', '--prepared-on', '2026-11-29'],
+    ['--mode', 'preflight', '--activation', 'enabled', '--run-id', '1'],
+    ['--mode', 'preflight', '--activation', 'on'],
+  ]) {
+    assert.equal(parsePublishArgs(bad), undefined, JSON.stringify(bad));
+  }
+});
+
+test('a preflight with unavailable state prints an aggregate result and writes nothing', async () => {
+  const a = adapters();
+  const r = await runPublishCommand(['--mode', 'preflight', '--activation', 'enabled'], TOKEN, a);
+  assert.equal(r.exitCode, 0);
+  assert.deepEqual(a.sends, []);
+  const result = parsePreflightResult(r.stdout);
+  assert.ok(result, r.stdout);
+  assert.equal(result.outcome, 'stopped');
+  assert.deepEqual(result.reasons, ['state-unavailable']);
+  for (const canary of [TOKEN, 'REMOTE-ERROR-CANARY']) assert.ok(!r.stdout.includes(canary));
+  assert.equal(parsePublicationResult(r.stdout), undefined, 'not a publication result');
+});
+
+const PASSED: PreflightResult = {
+  kind: 'readme-health-preflight',
+  outcome: 'passed',
+  reasons: [],
+  mainSha: 'c'.repeat(40),
+  objects: { tree: 'created-valid', singleParent: 'created-valid', twoParent: 'created-valid' },
+};
+
+test('preflight results are strictly validated, including consistency', () => {
+  assert.deepEqual(parsePreflightResult(serializePreflightResult(PASSED)), PASSED);
+  const accepted: PreflightResult[] = [
+    {
+      ...PASSED,
+      outcome: 'failed',
+      reasons: ['preflight-identity-mismatch', 'preflight-signature-unverified'],
+      objects: {
+        tree: 'created-valid',
+        singleParent: 'created-invalid',
+        twoParent: 'created-invalid',
+      },
+    },
+    {
+      ...PASSED,
+      outcome: 'stopped',
+      reasons: ['write-outcome-unknown'],
+      objects: { tree: 'created-valid', singleParent: 'unknown', twoParent: 'not-attempted' },
+    },
+    {
+      ...PASSED,
+      outcome: 'disabled',
+      reasons: ['preflight-disabled'],
+      objects: { tree: 'not-attempted', singleParent: 'not-attempted', twoParent: 'not-attempted' },
+    },
+  ];
+  for (const r of accepted) assert.deepEqual(parsePreflightResult(serializePreflightResult(r)), r);
+  const refused: unknown[] = [
+    { ...PASSED, extra: true },
+    { ...PASSED, reasons: ['preflight-identity-mismatch'] },
+    { ...PASSED, objects: { ...PASSED.objects, twoParent: 'created-invalid' } },
+    { ...PASSED, mainSha: null },
+    { ...PASSED, outcome: 'failed', reasons: [] },
+    { ...PASSED, outcome: 'failed', reasons: ['write-rejected'] },
+    { ...PASSED, outcome: 'disabled', reasons: ['preflight-disabled'] },
+    {
+      ...PASSED,
+      outcome: 'stopped',
+      reasons: ['write-rejected'],
+      objects: { tree: 'rejected', singleParent: 'created-valid', twoParent: 'not-attempted' },
+    },
+    { ...PASSED, objects: { ...PASSED.objects, tree: 'moved-ref' } },
+  ];
+  for (const r of refused) {
+    assert.equal(parsePreflightResult(JSON.stringify(r)), undefined, JSON.stringify(r));
+  }
+});
+
+test('the preflight summary says no ref or pull request is touched', () => {
+  const md = renderPreflightSummary(PASSED);
+  assert.match(md, /no branch, ref or pull request is created, moved or edited/);
+  assert.match(md, /\| Two-parent commit \| `created-valid` \|/);
 });

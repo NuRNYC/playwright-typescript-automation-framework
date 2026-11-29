@@ -14,7 +14,10 @@ import {
   EXECUTOR_REASONS,
   gitBlobSha,
   publicationBody,
+  preflightMessage,
   runMaintenance,
+  runPreflight,
+  serializePreflightResult,
   runPublication,
   serializePublicationResult,
   type Evaluate,
@@ -44,7 +47,7 @@ import {
 } from './readme-publication.ts';
 import { SECTION_END, SECTION_START, locateSection, replaceSection } from './readme-health.ts';
 import type { DryRunReport } from './readme-dry-run.ts';
-import { parsePublicationResult } from './readme-publication-cli.ts';
+import { parsePreflightResult, parsePublicationResult } from './readme-publication-cli.ts';
 import type { Retrieved } from './verdict.ts';
 
 /* ------------------------------------------------------------------ *
@@ -1557,5 +1560,182 @@ test('real executor results, including partial success and lost responses, pass 
   );
   for (const r of results) {
     assert.deepEqual(parsePublicationResult(serializePublicationResult(r)), r, JSON.stringify(r));
+  }
+});
+
+/* ------------------------------------------------------------------ *
+ * C5E-4: object-only preflight
+ * ------------------------------------------------------------------ */
+
+const REF_WRITES = ['createBranch', 'updateBranch', 'openPull', 'updatePullBody'];
+
+async function preflight(gh: FakeGitHub, activation: 'enabled' | 'disabled' = 'enabled') {
+  const result = await runPreflight({ activation }, { reads: gh.reads(), writes: gh.writes() });
+  // Every preflight result passes the strict parser unchanged.
+  assert.deepEqual(parsePreflightResult(serializePreflightResult(result)), result);
+  return result;
+}
+
+function refState(gh: FakeGitHub): string {
+  return JSON.stringify({ main: gh.main, branch: gh.branch, pulls: gh.pulls });
+}
+
+test('preflight creates only unreferenced objects and validates both commit shapes', async () => {
+  const { gh, m1 } = world();
+  await run(gh, source(200, m1)); // an existing branch and PR must stay untouched
+  const before = refState(gh);
+  const writes = gh.writeLog.length;
+  const r = await preflight(gh);
+  assert.deepEqual(r, {
+    kind: 'readme-health-preflight',
+    outcome: 'passed',
+    reasons: [],
+    mainSha: gh.main,
+    objects: { tree: 'created-valid', singleParent: 'created-valid', twoParent: 'created-valid' },
+  });
+  assert.deepEqual(gh.writeLog.slice(writes), ['createTree', 'createCommit', 'createMergeCommit']);
+  assert.ok(!gh.writeLog.slice(writes).some((w) => REF_WRITES.includes(w)), 'no ref or PR write');
+  assert.equal(refState(gh), before);
+  // The objects exist with the exact pinned content and parent order.
+  const created = [...gh.commits.values()].filter((c) =>
+    c.message.includes('Readme-Health-Preflight'),
+  );
+  assert.equal(created.length, 2);
+  const [single, merge] = created;
+  assert.ok(single && merge);
+  assert.deepEqual(single.parents, [gh.main]);
+  assert.equal(single.message, preflightMessage('single', gh.main));
+  assert.deepEqual(merge.parents, [single.sha, gh.main]);
+  assert.equal(single.tree, gh.commits.get(gh.main)?.tree, "main's own tree");
+});
+
+test('a disabled preflight creates nothing', async () => {
+  const { gh } = world();
+  const r = await preflight(gh, 'disabled');
+  assert.equal(r.outcome, 'disabled');
+  assert.deepEqual(r.reasons, ['preflight-disabled']);
+  assert.deepEqual(gh.writeLog, []);
+});
+
+test('preflight reports unexpected attribution or signing without relaxing any check', async () => {
+  const cases: [string, (gh: FakeGitHub) => void, string][] = [
+    ['identity', (gh) => (gh.commitIdentity = HUMAN), 'preflight-identity-mismatch'],
+    [
+      'committer',
+      (gh) => (gh.commitIdentity = { ...BOT, email: 'noreply@github.com' }),
+      'preflight-identity-mismatch',
+    ],
+    ['signature', (gh) => (gh.signsCommits = false), 'preflight-signature-unverified'],
+  ];
+  for (const [name, tweak, reason] of cases) {
+    const { gh } = world();
+    tweak(gh);
+    const before = refState(gh);
+    const r = await preflight(gh);
+    assert.equal(r.outcome, 'failed', name);
+    assert.deepEqual(r.reasons, [reason], name);
+    assert.deepEqual(r.objects, {
+      tree: 'created-valid',
+      singleParent: 'created-invalid',
+      twoParent: 'not-attempted',
+    });
+    assert.equal(refState(gh), before, name);
+  }
+});
+
+test('preflight stops on rejected or lost writes and never retries', async () => {
+  for (const [kind, fault, reason, objects] of [
+    [
+      'createTree',
+      'rejected',
+      'write-rejected',
+      { tree: 'rejected', singleParent: 'not-attempted', twoParent: 'not-attempted' },
+    ],
+    [
+      'createCommit',
+      'lost-applied',
+      'write-outcome-unknown',
+      { tree: 'created-valid', singleParent: 'unknown', twoParent: 'not-attempted' },
+    ],
+    [
+      'createMergeCommit',
+      'rejected',
+      'write-rejected',
+      { tree: 'created-valid', singleParent: 'created-valid', twoParent: 'rejected' },
+    ],
+  ] as const) {
+    const { gh } = world();
+    gh.faults.set(kind, fault);
+    const r = await preflight(gh);
+    assert.equal(r.outcome, 'stopped', kind);
+    assert.deepEqual(r.reasons, [reason], kind);
+    assert.deepEqual(r.objects, objects, kind);
+    assert.equal(gh.writeLog.filter((w) => w === kind).length, 1, `${kind} not retried`);
+  }
+});
+
+test('preflight stops when refs or PRs change during the run', async () => {
+  const { gh } = world();
+  gh.before.set('createCommit', () =>
+    gh.advanceMain({ 'src/app.ts': 'export const raced = 9;\n' }),
+  );
+  const r = await preflight(gh);
+  assert.equal(r.outcome, 'stopped');
+  assert.deepEqual(r.reasons, ['preflight-state-changed']);
+  assert.ok(!gh.writeLog.includes('createMergeCommit'));
+});
+
+test('preflight with unreadable state stops before creating anything', async () => {
+  const { gh } = world();
+  gh.failingReads.add('listPulls');
+  const r = await preflight(gh);
+  assert.equal(r.outcome, 'stopped');
+  assert.deepEqual(r.reasons, ['state-unavailable']);
+  assert.deepEqual(gh.writeLog, []);
+});
+
+test('a preflight tree that differs from main stops before any commit is created', async () => {
+  const { gh } = world();
+  const writes = gh.writes();
+  const r = await runPreflight(
+    { activation: 'enabled' },
+    {
+      reads: gh.reads(),
+      writes: {
+        ...writes,
+        createTree: async (base, text) => {
+          const t = await writes.createTree(base, `${text}\nextra\n`);
+          return t;
+        },
+      },
+    },
+  );
+  assert.equal(r.outcome, 'failed');
+  assert.deepEqual(r.reasons, ['preflight-tree-mismatch']);
+  assert.deepEqual(r.objects, {
+    tree: 'created-invalid',
+    singleParent: 'not-attempted',
+    twoParent: 'not-attempted',
+  });
+  assert.ok(!gh.writeLog.includes('createCommit'));
+  assert.deepEqual(parsePreflightResult(serializePreflightResult(r)), r);
+});
+
+test('an invalid single-parent commit fails fast: no two-parent commit and no further write', async () => {
+  for (const tweak of [
+    (gh: FakeGitHub) => (gh.commitIdentity = HUMAN),
+    (gh: FakeGitHub) => (gh.signsCommits = false),
+  ]) {
+    const { gh } = world();
+    tweak(gh);
+    const r = await preflight(gh);
+    assert.equal(r.outcome, 'failed');
+    assert.equal(r.objects.singleParent, 'created-invalid');
+    assert.equal(r.objects.twoParent, 'not-attempted');
+    assert.deepEqual(
+      gh.writeLog,
+      ['createTree', 'createCommit'],
+      'no write after the invalid commit',
+    );
   }
 });

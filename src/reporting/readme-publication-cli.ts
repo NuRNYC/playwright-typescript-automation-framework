@@ -31,9 +31,14 @@ import {
   EXECUTOR_REASONS,
   createEvaluator,
   createSourceRenderer,
+  PREFLIGHT_OBJECT_STATES,
+  PREFLIGHT_REASONS,
   runMaintenance,
+  runPreflight,
   runPublication,
+  serializePreflightResult,
   serializePublicationResult,
+  type PreflightResult,
   type PublicationDeps,
   type PublicationResult,
 } from './readme-publication-executor.ts';
@@ -58,12 +63,18 @@ export type PublishArgs =
       readonly mode: 'integrate-main';
       readonly preparedOn: string;
       readonly activation: 'enabled' | 'disabled';
+    }
+  | {
+      /** Object-only preflight (ADR-0013 section 12): no ref or PR is touched. */
+      readonly mode: 'preflight';
+      readonly activation: 'enabled' | 'disabled';
     };
 
 const POSITIVE = /^[1-9]\d{0,15}$/;
 const DAY = /^\d{4}-\d{2}-\d{2}$/;
 const PUBLISH_FLAGS = ['--mode', '--run-id', '--run-attempt', '--prepared-on', '--activation'];
 const MAINTENANCE_FLAGS = ['--mode', '--prepared-on', '--activation'];
+const PREFLIGHT_FLAGS = ['--mode', '--activation'];
 
 /** Every flag of the mode exactly once, each with a value; anything else is a usage error. */
 export function parsePublishArgs(argv: readonly string[]): PublishArgs | undefined {
@@ -78,11 +89,18 @@ export function parsePublishArgs(argv: readonly string[]): PublishArgs | undefin
   }
   const mode = values.get('--mode');
   const expected =
-    mode === 'publish' ? PUBLISH_FLAGS : mode === 'integrate-main' ? MAINTENANCE_FLAGS : undefined;
+    mode === 'publish'
+      ? PUBLISH_FLAGS
+      : mode === 'integrate-main'
+        ? MAINTENANCE_FLAGS
+        : mode === 'preflight'
+          ? PREFLIGHT_FLAGS
+          : undefined;
   if (expected === undefined || values.size !== expected.length) return undefined;
   if (!expected.every((flag) => values.has(flag))) return undefined;
   const activation = values.get('--activation');
   if (activation !== 'enabled' && activation !== 'disabled') return undefined;
+  if (mode === 'preflight') return { mode, activation };
   const preparedOn = values.get('--prepared-on') ?? '';
   if (!DAY.test(preparedOn) || !isCalendarInstant(`${preparedOn}T00:00:00Z`)) return undefined;
   if (mode === 'integrate-main') return { mode, preparedOn, activation };
@@ -153,6 +171,10 @@ export async function runPublishCommand(
   }
   try {
     const deps = publicationDeps(token, adapters);
+    if (args.mode === 'preflight') {
+      const preflight = await runPreflight({ activation: args.activation }, deps);
+      return { exitCode: 0, stdout: serializePreflightResult(preflight), stderr: '' };
+    }
     const result =
       args.mode === 'publish'
         ? await runPublication(
@@ -319,6 +341,95 @@ export function renderPublicationSummary(result: PublicationResult): string {
         ? 'none'
         : `\`${result.reconciliation.step}\`: \`${result.reconciliation.observed}\``
     } |`,
+  ];
+  return `${lines.join('\n')}\n`;
+}
+
+/* ------------------------------------------------------------------ *
+ * Preflight results
+ * ------------------------------------------------------------------ */
+
+const PREFLIGHT_KEYS = ['kind', 'outcome', 'reasons', 'mainSha', 'objects'];
+const PREFLIGHT_OUTCOMES = ['passed', 'failed', 'stopped', 'disabled'];
+const PREFLIGHT_CHECKS = new Set<string>([
+  'preflight-tree-mismatch',
+  'preflight-parents-mismatch',
+  'preflight-message-mismatch',
+  'preflight-identity-mismatch',
+  'preflight-signature-unverified',
+  'preflight-state-changed',
+]);
+
+/**
+ * Strictly re-validates a serialized preflight result, including
+ * consistency: `passed` created all three objects validly with no reason;
+ * `disabled` attempted nothing; objects are attempted in order (tree,
+ * single-parent, two-parent); `failed` names at least one check code.
+ */
+export function parsePreflightResult(text: string): PreflightResult | undefined {
+  if (typeof text !== 'string' || Buffer.byteLength(text, 'utf8') > MAX_RESULT_BYTES) {
+    return undefined;
+  }
+  let value: unknown;
+  try {
+    value = JSON.parse(text);
+  } catch {
+    return undefined;
+  }
+  if (!exactKeys(value, PREFLIGHT_KEYS)) return undefined;
+  const v = value;
+  if (v.kind !== 'readme-health-preflight') return undefined;
+  if (typeof v.outcome !== 'string' || !PREFLIGHT_OUTCOMES.includes(v.outcome)) return undefined;
+  if (!codeList(v.reasons, new Set<string>(PREFLIGHT_REASONS))) return undefined;
+  if (v.mainSha !== null && (typeof v.mainSha !== 'string' || !SHA.test(v.mainSha))) {
+    return undefined;
+  }
+  if (!exactKeys(v.objects, ['tree', 'singleParent', 'twoParent'])) return undefined;
+  const states = new Set<string>(PREFLIGHT_OBJECT_STATES);
+  const order = [v.objects.tree, v.objects.singleParent, v.objects.twoParent];
+  if (!order.every((s) => typeof s === 'string' && states.has(s))) return undefined;
+  const r = value as unknown as PreflightResult;
+  // Attempted in order: a later object only after an earlier one was created.
+  for (let i = 1; i < order.length; i++) {
+    const earlier = order[i - 1];
+    const created = earlier === 'created-valid' || earlier === 'created-invalid';
+    if (order[i] !== 'not-attempted' && !created) return undefined;
+  }
+  const reasons = r.reasons;
+  switch (r.outcome) {
+    case 'passed':
+      return reasons.length === 0 && order.every((s) => s === 'created-valid') && r.mainSha !== null
+        ? r
+        : undefined;
+    case 'disabled':
+      return reasons.length === 1 &&
+        reasons[0] === 'preflight-disabled' &&
+        order.every((s) => s === 'not-attempted')
+        ? r
+        : undefined;
+    case 'failed':
+      return reasons.length > 0 && reasons.every((x) => PREFLIGHT_CHECKS.has(x)) ? r : undefined;
+    case 'stopped':
+      return reasons.length > 0 && !reasons.includes('preflight-disabled') ? r : undefined;
+  }
+}
+
+export function renderPreflightSummary(result: PreflightResult): string {
+  const lines = [
+    '## README health preflight',
+    '',
+    result.outcome === 'disabled'
+      ? '**Preflight is disabled.** No object was created.'
+      : 'Object-only preflight: no branch, ref or pull request is created, moved or edited by this mode.',
+    '',
+    '| Item | Value |',
+    '| --- | --- |',
+    `| Outcome | \`${result.outcome}\` |`,
+    `| Reasons | ${codes(result.reasons)} |`,
+    `| Pinned main | ${result.mainSha === null ? 'not read' : `\`${result.mainSha}\``} |`,
+    `| Tree | \`${result.objects.tree}\` |`,
+    `| Single-parent commit | \`${result.objects.singleParent}\` |`,
+    `| Two-parent commit | \`${result.objects.twoParent}\` |`,
   ];
   return `${lines.join('\n')}\n`;
 }

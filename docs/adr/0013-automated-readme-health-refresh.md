@@ -40,7 +40,13 @@
   integrate-main maintenance, and the history, continuity and
   result-validation changes. Write permissions, settings changes,
   activation, automatic publication and live validation remain **pending**
-  and not approved.
+  and not approved. Section 12 (C5E-4: the prepared activation change — job
+  write permissions and `--activation enabled` behind the still-unset
+  activation variable — an object-only preflight mode and the live
+  activation runbook) was accepted by the maintainer through PR #63 on
+  2026-11-29, as preparation only. C5E-4 is not complete: live validation,
+  the repository-setting change, setting the activation variable and
+  automatic publication remain **pending** and not approved.
 - **Date:** 2026-11-28
 - **Scope:** How the README "Test Automation Health" snapshot defined by
   [ADR-0012](0012-readme-test-automation-health.md) may later be refreshed
@@ -1076,6 +1082,121 @@ write permission, the repository-setting change, the activation variable,
 (attribution and signing, PR CI approval, the strict required check and the
 unattributed-changes rule). The limitations above stand. No workflow holds
 a write permission.
+
+### 12. C5E-4: prepared manual activation (implemented, accepted — preparation only; live validation pending)
+
+C5E-4 prepares activation without performing it. After this change the
+publication job holds write permissions and invokes the executor with
+`--activation enabled`, but it still runs **only** when dispatched from
+`main` with `publish: true` **and** `vars.README_HEALTH_PUBLISH ==
+'enabled'`; the variable stays unset, the repository setting "Allow GitHub
+Actions to create and approve pull requests" stays off, and nothing is
+dispatched. Setting the variable, changing the setting and each live step
+of the runbook are separate maintainer actions.
+
+**Workflow boundary.**
+
+- `workflow_dispatch` only; no `workflow_run` publication.
+- Workflow-level permissions stay `actions: read`, `contents: read`.
+- Only the `publish` job is granted `actions: read`, `contents: write`,
+  `pull-requests: write`. No other job or workflow may hold a write
+  permission, and only this job may pass `--activation enabled` (guard
+  tests).
+- Trusted checkout of `github.sha` without persisted credentials, no
+  dependency install, no artifact or evaluated-run code, one job-token
+  mapping in the publish step, and the single non-cancelling concurrency
+  group are unchanged.
+- `contents: write` does not reach `main`: the `main-protection` ruleset
+  requires a pull request and has no bypass actor, and the executor has no
+  request that targets `main`. `pull-requests: write` together with the
+  repository setting also lets the token approve pull requests; approvals
+  grant nothing here because 0 are required and the `test` check gates.
+
+**Object-only preflight (`--mode preflight`).** Before any real
+publication, GitHub's actual attribution and signing of `GITHUB_TOKEN`
+commits are observed with objects nothing references:
+
+- reads the `main` tip, its tree and README, and records the automation
+  branch head and the open pull requests;
+- creates a tree from `main`'s tree with the unchanged `main` README
+  (pinned safe content), which must equal `main`'s tree;
+- creates one single-parent commit (parent: the `main` tip) and one
+  two-parent commit (parents: that commit, then the `main` tip) with fixed
+  messages carrying a `Readme-Health-Preflight` trailer;
+- validates each against the same strict expectations as real publication
+  — ordered parents, tree, exact message, author and committer
+  `github-actions[bot]`, verified signature — and reports which expectation
+  failed with fixed codes; no check is relaxed; an invalid single-parent
+  commit fails fast, so no two-parent commit is attempted;
+- re-reads `main`, the branch and the pull requests afterwards and
+  requires them unchanged;
+- never creates or moves a ref, never opens or edits a pull request, and
+  never retries; with `--activation disabled` it writes nothing.
+
+This reuses the accepted transport functions without change. The one
+amendment to section 11: `createMergeCommit` is now also called by the
+preflight, for an unreferenced object only; it is still never used to move
+a ref outside integrate-main maintenance.
+
+**Evidence to collect** (per live step, kept outside the repository): the
+dispatch run id and attempt, the trusted execution commit, the evaluated
+run id, attempt and source SHA, the aggregate result JSON, the created
+branch head and PR number, the commit's GitHub verification state and
+reason, the PR's CI run ids and their approval, the required-check state,
+and the observed behaviour of the unattributed-changes rule. No token,
+log of request bodies or raw evidence archive is kept.
+
+**Stop conditions** (stop, pause, report; never retry or patch):
+
+- the preflight reports anything but `passed`, or any ref or PR changed;
+- any result other than the one the runbook step expects, including
+  `write-outcome-unknown`, `created-object-unexpected`,
+  `post-write-state-mismatch` or `state-changed-before-write`;
+- a duplicate commit or a second open refresh PR;
+- PR CI that cannot satisfy the strict required `test` check after
+  approval, or an unattributed-changes rule that blocks merging;
+- any write outside the automation branch and its PR.
+
+**Rollback and pause.**
+
+1. Pause: delete the `README_HEALTH_PUBLISH` variable (or set it to any
+   other value). The job's gate then skips it; nothing else is needed.
+2. Stronger stop: disable the workflow (`gh workflow disable
+readme-health-publish.yml`).
+3. Turn the repository setting back off.
+4. Leave the automation branch and any refresh PR for the maintainer:
+   close the PR if unwanted; branch deletion is a maintainer decision.
+   Preflight objects are unreferenced and need no cleanup.
+5. Revert the permission and activation change through a reviewed pull
+   request if activation is abandoned.
+
+**Tests (synthetic).** Preflight: a passing run creating exactly a tree, a
+single-parent and a two-parent commit with no ref or PR write and refs
+unchanged; disabled operation; identity, committer and signature
+mismatches reported without relaxing a check, failing fast after an
+invalid single-parent commit with no further write; a tree
+mismatch stopping before any commit; rejected and lost writes never
+retried; refs changing mid-run; unreadable state; strict preflight result
+parsing and summary. Workflow: workflow-level read-only permissions, the
+three job grants, one `--activation enabled` invocation, the unchanged
+gate, mode handling and concurrency. Guard tests now allow write grants and
+enabled activation only in this job of this workflow and forbid them
+everywhere else, along with `workflow_run` publication.
+
+The ordered live procedure is in
+[the activation runbook](../readme-health-activation-runbook.md).
+Live validation remains **pending**.
+
+**Acceptance (2026-11-29, PR #63).** The maintainer accepted the gated
+manual-publication preparation (the `publish` job's `actions: read`,
+`contents: write` and `pull-requests: write`, `--activation enabled`
+behind the unchanged `main`, `publish: true` and activation-variable gate),
+the object-only preflight with fail-fast validation, and the activation
+runbook. This is preparation only; C5E-4 is **not complete**. Still
+**pending, not approved:** every live validation step of the runbook, the
+repository setting "Allow GitHub Actions to create and approve pull
+requests", setting the `README_HEALTH_PUBLISH` variable, and automatic
+publication. The variable is unset and the setting is off.
 
 ## Consequences
 

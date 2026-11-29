@@ -374,19 +374,29 @@ const codeOf = (text: string): string =>
     .filter((line) => !/^\s*#/.test(line))
     .join('\n');
 
-test('no workflow grants a write permission or enables publication', () => {
+test('only the publish job of the publication workflow writes or enables publication', () => {
   const dir = resolve('.github/workflows');
   for (const name of readdirSync(dir)) {
     const text = codeOf(readFileSync(resolve(dir, name), 'utf8'));
+    assert.ok(!/write-all/.test(text), `${name} grants write-all`);
+    if (name === 'readme-health-publish.yml') {
+      // Exactly one job-level grant of each write permission, and one enabled invocation.
+      assert.deepEqual(text.match(/^ {6}contents: write$/gm), ['      contents: write'], name);
+      assert.deepEqual(
+        text.match(/^ {6}pull-requests: write$/gm),
+        ['      pull-requests: write'],
+        name,
+      );
+      assert.equal(text.match(/:\s*write\b/g)?.length, 2, name);
+      assert.equal(text.match(/--activation\s+enabled/g)?.length, 1, name);
+      assert.ok(!text.includes('workflow_run'), `${name} must stay manual-only`);
+      continue;
+    }
     assert.ok(!/contents:\s*write/.test(text), `${name} grants contents: write`);
     assert.ok(!/pull-requests:\s*write/.test(text), `${name} grants pull-requests: write`);
-    assert.ok(!/write-all/.test(text), `${name} grants write-all`);
     assert.ok(!/--activation\s+enabled/.test(text), `${name} enables publication`);
-    // Only the manual-only publication workflow may wire publication.
-    if (name !== 'readme-health-publish.yml') {
-      assert.ok(!text.includes('readme-health-publish'), `${name} wires publication`);
-      assert.ok(!text.includes('README_HEALTH_PUBLISH'), `${name} maps the publication token`);
-    }
+    assert.ok(!text.includes('readme-health-publish'), `${name} wires publication`);
+    assert.ok(!text.includes('README_HEALTH_PUBLISH'), `${name} maps the publication token`);
   }
 });
 

@@ -28,7 +28,7 @@ test('publication is manual-only: workflow_dispatch with mode, run, attempt and 
     '      publish:',
   ]);
   assert.match(on, /publish:\n(?: {8}.*\n)*? {8}type: boolean\n {8}default: false/);
-  assert.match(on, /- publish\n {10}- integrate-main/);
+  assert.match(on, /- publish\n {10}- integrate-main\n {10}- preflight/);
   for (const trigger of [
     'workflow_run',
     'pull_request',
@@ -48,17 +48,30 @@ test('the job is gated on main, the explicit input and the activation variable',
   assert.equal(PUBLISH.match(/^ {2}[a-z-]+:$/gm)?.length, 1, 'exactly one job');
 });
 
-test('permissions stay read-only and the script is invoked disabled', () => {
+test('only the publish job may write; the workflow level stays read-only', () => {
+  const workflowLevel = /^permissions:\n((?: {2}.*\n)+)/m.exec(PUBLISH)?.[1] ?? '';
+  assert.equal(workflowLevel, '  actions: read\n  contents: read\n');
+  const jobLevel = /^ {4}permissions:\n((?: {6}.*\n)+)/m.exec(PUBLISH)?.[1] ?? '';
+  assert.equal(
+    jobLevel,
+    '      actions: read\n      contents: write\n      pull-requests: write\n',
+  );
   const grants = PUBLISH.match(/^\s+[a-z-]+: (read|write|none)$/gm) ?? [];
   assert.deepEqual(grants.map((g) => g.trim()).sort(), [
     'actions: read',
     'actions: read',
     'contents: read',
-    'contents: read',
+    'contents: write',
+    'pull-requests: write',
   ]);
-  assert.ok(!/:\s*write\b|write-all/.test(PUBLISH), 'no write grant');
-  assert.match(PUBLISH, /--activation disabled > "\$out\/result\.json"/);
-  assert.ok(!PUBLISH.includes('--activation enabled'));
+  assert.ok(!/write-all|id-token|packages:|workflows:/.test(PUBLISH));
+});
+
+test('the job invokes the script enabled, once, behind the unchanged gate', () => {
+  assert.deepEqual(PUBLISH.match(/--activation \w+/g), ['--activation enabled']);
+  assert.match(PUBLISH, /"\$@" --activation enabled > "\$out\/result\.json"/);
+  assert.match(PUBLISH, /preflight\)\n\s+set -- --mode preflight ;;/);
+  assert.match(PUBLISH, /\*\)\n\s+echo "publication: unknown mode"; exit 2 ;;/);
 });
 
 test('one non-cancelling concurrency group serializes publication and maintenance', () => {
