@@ -17,6 +17,9 @@
  *   POST  /repos/{repo}/git/refs                         create the automation branch
  *   POST  /repos/{repo}/git/trees                        README-only tree on a base tree
  *   POST  /repos/{repo}/git/commits                      one commit, explicit single parent
+ *                                                        (or, for explicit integrate-main
+ *                                                        maintenance only, exactly two
+ *                                                        distinct parents: C5E-3, change A)
  *   PATCH /repos/{repo}/git/refs/heads/{automation}      `force: false`, always
  *   POST  /repos/{repo}/pulls                            head = automation branch, base = main
  *   PATCH /repos/{repo}/pulls/{number}                   body only
@@ -146,6 +149,15 @@ export interface PublicationWrites {
     message: string,
     tree: string,
     parent: string,
+  ) => Promise<WriteOutcome<CreatedCommit>>;
+  /**
+   * Maintenance only (ADR-0013 section 11, change A): a merge commit with
+   * exactly two validated, distinct parents, in the given order.
+   */
+  readonly createMergeCommit: (
+    message: string,
+    tree: string,
+    parents: readonly [string, string],
   ) => Promise<WriteOutcome<CreatedCommit>>;
   /** Non-force update of the automation branch only. */
   readonly updateBranch: (toSha: string) => Promise<WriteOutcome<string>>;
@@ -582,6 +594,30 @@ export function createPublicationTransport(config: PublicationTransportConfig): 
       if (!shaArg(tree, parent)) return { status: 'rejected' };
       // No author, committer or signature: GitHub attributes and signs the commit.
       const r = await write('POST', '/git/commits', { message, tree, parents: [parent] }, 201);
+      if (r.status !== 'ok') return r;
+      const c = gitCommit(r.value);
+      return c === undefined ? { status: 'unknown' } : { status: 'ok', value: c };
+    },
+
+    createMergeCommit: async (
+      message: string,
+      tree: string,
+      parents: readonly [string, string],
+    ): Promise<WriteOutcome<CreatedCommit>> => {
+      const [first, second] = parents;
+      if (
+        (parents as readonly string[]).length !== 2 ||
+        !shaArg(tree, first, second) ||
+        first === second
+      ) {
+        return { status: 'rejected' };
+      }
+      const r = await write(
+        'POST',
+        '/git/commits',
+        { message, tree, parents: [first, second] },
+        201,
+      );
       if (r.status !== 'ok') return r;
       const c = gitCommit(r.value);
       return c === undefined ? { status: 'unknown' } : { status: 'ok', value: c };

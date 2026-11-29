@@ -10,7 +10,8 @@
   and [`docs/security-testing-policy.md`](../security-testing-policy.md).
   Changes no code, workflow, schema or test.
 - **Amended:** 2026-11-28 — read-only use of the transport and reconciler in
-  the ADR-0013 dry-run workflow (see the note under "Token"); 2026-11-26 —
+  the ADR-0013 dry-run workflow, and (C5E-3, pending review) in the unarmed
+  publication workflow (see the notes under "Token"); 2026-11-26 —
   evidence precedence: established contradictions
   and confirmed untrusted origins take precedence over missing evidence; see
   the note under "Gate verdict states".
@@ -263,6 +264,15 @@ change.
 > redirect rules and precedence apply, nothing is written to GitHub, and no
 > verdict bundle is produced there. `tests.yml` permissions are unchanged, and
 > the operator tool (`scripts/verify-quality-verdict.ts`) stays a local tool.
+>
+> **Amended on 2026-11-28 (ADR-0013 C5E-3, proposed, pending review).** The
+> same read-only transport and reconciler are also used, through the README
+> health evaluator and recorded-source renderer, by the manual-only
+> publication workflow (`readme-health-publish.yml`) and its entry script
+> (`scripts/readme-health-publish.ts`), under the same trust policy and
+> verification contract. That job is unarmed and read-only (ADR-0013
+> section 11); this record's contract is unchanged, and any later write
+> capability belongs to ADR-0013, not to the verdict contract.
 
 ### Existing workflow behaviour
 

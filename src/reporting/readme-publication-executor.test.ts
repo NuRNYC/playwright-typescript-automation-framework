@@ -14,7 +14,9 @@ import {
   EXECUTOR_REASONS,
   gitBlobSha,
   publicationBody,
+  runMaintenance,
   runPublication,
+  serializePublicationResult,
   type Evaluate,
   type RenderSource,
   type PublicationRequest,
@@ -34,6 +36,7 @@ import {
   AUTOMATION_IDENTITY,
   PLAN_REASONS,
   commitMessage,
+  mergeMessage,
   parsePrMarker,
   parseSourceTrailer,
   type PublicationSource,
@@ -41,6 +44,7 @@ import {
 } from './readme-publication.ts';
 import { SECTION_END, SECTION_START, locateSection, replaceSection } from './readme-health.ts';
 import type { DryRunReport } from './readme-dry-run.ts';
+import { parsePublicationResult } from './readme-publication-cli.ts';
 import type { Retrieved } from './verdict.ts';
 
 /* ------------------------------------------------------------------ *
@@ -362,6 +366,17 @@ class FakeGitHub {
         this.apply('createCommit', (): WriteOutcome<CreatedCommit> => {
           const sha = this.storeCommit(
             [parent],
+            tree,
+            this.commitIdentity,
+            message,
+            this.signsCommits,
+          );
+          return { status: 'ok', value: { ...this.listed(sha), tree } };
+        }),
+      createMergeCommit: (message, tree, parents) =>
+        this.apply('createMergeCommit', (): WriteOutcome<CreatedCommit> => {
+          const sha = this.storeCommit(
+            [parents[0], parents[1]],
             tree,
             this.commitIdentity,
             message,
@@ -1138,4 +1153,409 @@ test('the recorded-source check also runs while publication is disabled', async 
   });
   assert.equal(r.outcome, 'stopped');
   assert.deepEqual(r.reasons, ['recorded-source-unverifiable']);
+});
+
+/* ------------------------------------------------------------------ *
+ * C5E-3: explicit integrate-main maintenance
+ * ------------------------------------------------------------------ */
+
+function maintain(
+  gh: FakeGitHub,
+  options: {
+    activation?: PublicationRequest['activation'];
+    renderSource?: RenderSource;
+    reads?: PublicationReads;
+  } = {},
+): Promise<PublicationResult> {
+  return runMaintenance(
+    { preparedOn: '2026-11-28', activation: options.activation ?? 'enabled' },
+    {
+      reads: options.reads ?? gh.reads(),
+      writes: gh.writes(),
+      evaluate: () => Promise.reject(new Error('maintenance evaluates no candidate')),
+      renderSource: options.renderSource ?? renderer(),
+      repository: REPO,
+    },
+  );
+}
+
+/** First publication from m1, then main advances with a code change. */
+function behind(): { gh: FakeGitHub; m1: string; m2: string; older: PublicationSource } & {
+  ready: Promise<void>;
+} {
+  const { gh, m1, m2 } = world();
+  const older = source(200, m1);
+  const ready = run(gh, older).then((r) => {
+    assert.equal(r.outcome, 'published');
+    gh.advanceMain({ 'src/app.ts': 'export const a = 3;\n' });
+  });
+  return { gh, m1, m2, older, ready };
+}
+
+test('maintenance merges main with both histories, then the next evaluation proceeds', async () => {
+  const { gh, m2, older, ready } = behind();
+  await ready;
+  const oldHead = gh.branch;
+  const pinnedMain = gh.main;
+  const branchSection = locateSection(branchReadme(gh));
+  assert.ok(branchSection.ok);
+  // Routine publication still refuses to merge.
+  const routine = await run(gh, source(201, m2));
+  assert.deepEqual(routine.reasons, ['maintenance-required']);
+  assert.ok(!gh.writeLog.includes('createMergeCommit'));
+
+  const writes = gh.writeLog.length;
+  const r = await maintain(gh);
+  assert.equal(r.outcome, 'published', JSON.stringify(r));
+  assert.equal(r.mode, 'integrate-main');
+  assert.deepEqual(r.candidate, {
+    runId: older.runId,
+    runAttempt: older.runAttempt,
+    sourceSha: older.sourceSha,
+  });
+  assert.deepEqual(r.completedSteps, ['merge-main', 'update-pr-body']);
+  assert.deepEqual(gh.writeLog.slice(writes), [
+    'createTree',
+    'createMergeCommit',
+    'updateBranch',
+    'updatePullBody',
+  ]);
+  assert.ok(gh.branch);
+  const merge = gh.commits.get(gh.branch);
+  assert.ok(merge);
+  assert.deepEqual(merge.parents, [oldHead, pinnedMain], 'both histories, branch first');
+  assert.equal(merge.message, mergeMessage(pinnedMain));
+  assert.deepEqual(merge.author, BOT);
+  // main's tree with only README.md replaced, the branch section inside it.
+  const mainFiles = gh.files(pinnedMain);
+  const mergedFiles = gh.files(gh.branch);
+  assert.equal(mergedFiles['src/app.ts'], mainFiles['src/app.ts']);
+  const expected = replaceSection(mainFiles['README.md'] ?? '', branchSection.section);
+  assert.ok(expected.ok);
+  assert.equal(mergedFiles['README.md'], expected.text);
+  assert.equal(gh.main, pinnedMain, 'main is never written');
+  assert.deepEqual(parsePrMarker(openPull(gh).body), { source: older, head: gh.branch });
+
+  // The automation merge is accepted as history by the next evaluation.
+  const next = await run(gh, source(201, m2));
+  assert.equal(next.outcome, 'published', JSON.stringify(next));
+  assert.deepEqual(next.completedSteps, ['commit-section', 'update-pr-body']);
+  assert.deepEqual(gh.commits.get(gh.branch)?.parents, [merge.sha]);
+  const settled = await run(gh, source(201, m2));
+  assert.equal(settled.outcome, 'no-op');
+});
+
+test('maintenance preserves main bytes outside the section, including changed badges', async () => {
+  const { gh, ready } = behind();
+  await ready;
+  const before = locateSection(branchReadme(gh));
+  assert.ok(before.ok);
+  const mainText = gh.files(gh.main)['README.md'] ?? '';
+  const changed = mainText
+    .replace('Intro text.', 'Intro text, revised on main.')
+    .replace(BADGES, `${BADGES}[![New](https://x.invalid/b.svg)](https://x.invalid)\n`);
+  assert.notEqual(changed, mainText);
+  gh.advanceMain({ 'README.md': changed });
+  const r = await maintain(gh);
+  assert.equal(r.outcome, 'published', JSON.stringify(r));
+  const merged = branchReadme(gh);
+  assert.equal(outside(merged), outside(changed), "main's bytes outside the section");
+  const after = locateSection(merged);
+  assert.ok(after.ok);
+  assert.equal(after.section, before.section, 'the verified branch section inside it');
+});
+
+test('repeated maintenance cycles each add one merge of the pinned main tip', async () => {
+  const { gh, ready } = behind();
+  await ready;
+  const first = await maintain(gh);
+  assert.equal(first.outcome, 'published');
+  const firstMerge = gh.branch;
+  gh.advanceMain({ 'src/app.ts': 'export const a = 4;\n' });
+  const second = await maintain(gh);
+  assert.equal(second.outcome, 'published', JSON.stringify(second));
+  assert.ok(gh.branch);
+  assert.deepEqual(gh.commits.get(gh.branch)?.parents, [firstMerge, gh.main]);
+  // Nothing to integrate any more.
+  const third = await maintain(gh);
+  assert.equal(third.outcome, 'stopped');
+  assert.deepEqual(third.reasons, ['maintenance-not-applicable']);
+});
+
+test('maintenance while disabled plans the merge but writes nothing', async () => {
+  const { gh, ready } = behind();
+  await ready;
+  const writes = gh.writeLog.length;
+  const r = await maintain(gh, { activation: 'disabled' });
+  assert.equal(r.outcome, 'disabled');
+  assert.deepEqual(r.plannedSteps, ['merge-main', 'update-pr-body']);
+  assert.equal(gh.writeLog.length, writes);
+});
+
+test('maintenance without a refresh PR is not applicable', async () => {
+  const { gh } = world();
+  const r = await maintain(gh);
+  assert.equal(r.outcome, 'stopped');
+  assert.deepEqual(r.reasons, ['maintenance-not-applicable']);
+  assert.equal(r.candidate, null);
+});
+
+test('a main that changed the health section itself is a conflict, refused before writing', async () => {
+  const { gh, ready } = behind();
+  await ready;
+  const mainText = gh.files(gh.main)['README.md'] ?? '';
+  const replaced = replaceSection(mainText, section(SNAPSHOT, '2026-11-28', ' Manual refresh.'));
+  assert.ok(replaced.ok);
+  gh.advanceMain({ 'README.md': replaced.text });
+  const writes = gh.writeLog.length;
+  for (const activation of ['enabled', 'disabled'] as const) {
+    const r = await maintain(gh, { activation });
+    assert.equal(r.outcome, 'stopped', activation);
+    assert.deepEqual(r.reasons, ['maintenance-conflict'], activation);
+  }
+  assert.equal(gh.writeLog.length, writes);
+});
+
+test('maintenance refuses an unverifiable or altered recorded section', async () => {
+  const { gh, older, ready } = behind();
+  await ready;
+  const unverifiable = await maintain(gh, { renderSource: renderer([older.runId]) });
+  assert.deepEqual(unverifiable.reasons, ['recorded-source-unverifiable']);
+  tamper(gh, older);
+  gh.advanceMain({ 'src/app.ts': 'export const a = 5;\n' });
+  const altered = await maintain(gh);
+  assert.deepEqual(altered.reasons, ['recorded-section-mismatch']);
+  assert.ok(!gh.writeLog.includes('createMergeCommit'));
+});
+
+test('a lost maintenance ref update is reconciled; the next run only repairs the body', async () => {
+  const { gh, older, ready } = behind();
+  await ready;
+  gh.faults.set('updateBranch', 'lost-applied');
+  const first = await maintain(gh);
+  assert.equal(first.outcome, 'stopped');
+  assert.deepEqual(first.reconciliation, { step: 'merge-main', observed: 'applied' });
+  const merged = gh.branch;
+  const writes = gh.writeLog.length;
+  const repair = await maintain(gh);
+  assert.equal(repair.outcome, 'published', JSON.stringify(repair));
+  assert.deepEqual(repair.completedSteps, ['update-pr-body']);
+  assert.deepEqual(gh.writeLog.slice(writes), ['updatePullBody'], 'no second merge');
+  assert.equal(gh.branch, merged);
+  assert.deepEqual(parsePrMarker(openPull(gh).body), { source: older, head: merged });
+});
+
+test('a lost maintenance body update is repaired by routine publication too', async () => {
+  const { gh, older, ready } = behind();
+  await ready;
+  gh.faults.set('updatePullBody', 'lost-not-applied');
+  const first = await maintain(gh);
+  assert.deepEqual(first.reconciliation, { step: 'update-pr-body', observed: 'not-applied' });
+  const merged = gh.branch;
+  const repair = await run(gh, older);
+  assert.equal(repair.outcome, 'published', JSON.stringify(repair));
+  assert.deepEqual(repair.completedSteps, ['update-pr-body']);
+  assert.equal(gh.branch, merged);
+});
+
+test('a lost merge-commit creation leaves the branch unmoved and is not retried', async () => {
+  const { gh, ready } = behind();
+  await ready;
+  const head = gh.branch;
+  gh.faults.set('createMergeCommit', 'lost-applied');
+  const r = await maintain(gh);
+  assert.deepEqual(r.reconciliation, { step: 'merge-main', observed: 'unknown' });
+  assert.equal(gh.branch, head);
+  assert.equal(gh.writeLog.filter((w) => w === 'createMergeCommit').length, 1);
+  assert.equal((await maintain(gh)).outcome, 'published');
+});
+
+test('maintenance stops on concurrent changes and never overwrites a concurrent push', async () => {
+  {
+    const { gh, ready } = behind();
+    await ready;
+    gh.before.set('createTree', () =>
+      gh.advanceMain({ 'src/app.ts': 'export const raced = 3;\n' }),
+    );
+    const r = await maintain(gh);
+    assert.deepEqual(r.reasons, ['state-changed-before-write']);
+    assert.ok(!gh.writeLog.includes('createMergeCommit'));
+  }
+  {
+    const { gh, ready } = behind();
+    await ready;
+    let pushed = '';
+    gh.before.set('updateBranch', () => {
+      pushed = gh.pushToBranch({ 'README.md': `${branchReadme(gh)}\nRace.\n` });
+    });
+    const r = await maintain(gh);
+    assert.deepEqual(r.reasons, ['write-rejected']);
+    assert.equal(gh.branch, pushed);
+  }
+});
+
+test('a created merge commit with wrong parents or identity is never referenced', async () => {
+  const { gh, ready } = behind();
+  await ready;
+  const head = gh.branch;
+  gh.signsCommits = false;
+  const r = await maintain(gh);
+  assert.deepEqual(r.reasons, ['created-object-unexpected']);
+  assert.equal(gh.branch, head);
+});
+
+/* ------------------------------------------------------------------ *
+ * C5E-3: history validation and unauthorized merge shapes
+ * ------------------------------------------------------------------ */
+
+test('an unlisted first parent that is not on main stops', async () => {
+  const { gh, m1, m2 } = world();
+  await run(gh, source(200, m1));
+  const reads = gh.reads();
+  // A comparison that omits the first branch commit, so the listed chain
+  // starts from a commit that is unlisted but not on main.
+  const omitting: PublicationReads = {
+    ...reads,
+    compareCommits: async (base, head) => {
+      const r = await reads.compareCommits(base, head);
+      if (r.status !== 'ok' || base !== gh.main) return r;
+      return { status: 'ok', value: { ...r.value, commits: r.value.commits.slice(1) } };
+    },
+  };
+  gh.pushToBranch({ 'README.md': branchReadme(gh) }, BOT, commitMessage(source(200, m1)), true);
+  const r = await run(gh, source(201, m2), { reads: omitting });
+  assert.equal(r.outcome, 'stopped');
+  assert.deepEqual(r.reasons, ['branch-base-not-on-main']);
+});
+
+test('unknown ancestry of the branch base stops', async () => {
+  const { gh, m1, m2 } = world();
+  await run(gh, source(200, m1));
+  gh.failingReads.add('ancestry');
+  const r = await run(gh, source(201, m2));
+  assert.deepEqual(r.reasons, ['branch-ancestry-unknown']);
+});
+
+test('a duplicate or broken commit listing stops', async () => {
+  const { gh, m1, m2 } = world();
+  await run(gh, source(200, m1));
+  const reads = gh.reads();
+  const duplicating: PublicationReads = {
+    ...reads,
+    compareCommits: async (base, head) => {
+      const r = await reads.compareCommits(base, head);
+      if (r.status !== 'ok' || r.value.commits.length === 0) return r;
+      return {
+        status: 'ok',
+        value: { ...r.value, commits: [...r.value.commits, ...r.value.commits] },
+      };
+    },
+  };
+  const r = await run(gh, source(201, m2), { reads: duplicating });
+  assert.deepEqual(r.reasons, ['branch-history-not-linear']);
+});
+
+test('a marker head absent from the validated history gives no continuity', async () => {
+  const { gh, m1, m2 } = world();
+  await run(gh, source(200, m1));
+  // The marker names a commit that is not in the branch's own history.
+  Object.assign(openPull(gh), { body: publicationBody(source(200, m1), m2) });
+  const writes = gh.writeLog.length;
+  const r = await run(gh, source(201, m2));
+  assert.equal(r.outcome, 'stopped');
+  assert.deepEqual(r.reasons, ['branch-moved-since-last-publication']);
+  assert.equal(gh.writeLog.length, writes);
+});
+
+/** A merge commit pushed straight to the branch (synthetic). */
+function pushMerge(
+  gh: FakeGitHub,
+  second: string,
+  author: Person,
+  message: string,
+  verified = true,
+): string {
+  assert.ok(gh.branch);
+  const merged = gh.storeCommit(
+    [gh.branch, second],
+    gh.commits.get(gh.branch)?.tree ?? '',
+    author,
+    message,
+    verified,
+  );
+  gh.moveBranch(merged);
+  return merged;
+}
+
+test('human and unauthorized merge shapes stop', async () => {
+  const cases: [string, (gh: FakeGitHub) => void, string][] = [
+    [
+      'human merge of main',
+      (gh) => pushMerge(gh, gh.main, HUMAN, mergeMessage(gh.main)),
+      'human-edit-detected',
+    ],
+    [
+      'automation merge without a trailer',
+      (gh) => pushMerge(gh, gh.main, BOT, 'Merge main'),
+      'human-edit-detected',
+    ],
+    [
+      'trailer naming another commit',
+      (gh) => pushMerge(gh, gh.main, BOT, mergeMessage('9'.repeat(40))),
+      'human-edit-detected',
+    ],
+    [
+      'second parent off main',
+      (gh) => {
+        assert.ok(gh.branch);
+        const side = gh.commit([gh.branch], gh.files(gh.branch), BOT, 'side', true);
+        pushMerge(gh, side, BOT, mergeMessage(side));
+      },
+      'branch-history-not-linear',
+    ],
+  ];
+  for (const [name, mutate, reason] of cases) {
+    const { gh, m1, m2 } = world();
+    await run(gh, source(200, m1));
+    gh.advanceMain({ 'src/app.ts': 'export const a = 7;\n' });
+    mutate(gh);
+    Object.assign(openPull(gh), { body: publicationBody(source(200, m1), gh.branch ?? '') });
+    const writes = gh.writeLog.length;
+    for (const r of [await run(gh, source(201, m2)), await maintain(gh)]) {
+      assert.equal(r.outcome, 'stopped', name);
+      assert.deepEqual(r.reasons, [reason], name);
+    }
+    assert.equal(gh.writeLog.length, writes, name);
+  }
+});
+
+test('real executor results, including partial success and lost responses, pass the strict result parser', async () => {
+  const results: PublicationResult[] = [];
+  {
+    const { gh, m1 } = world();
+    results.push(await run(gh, source(200, m1), { activation: 'disabled' }));
+    gh.faults.set('openPull', 'rejected');
+    results.push(await run(gh, source(200, m1)));
+    results.push(await run(gh, source(200, m1)));
+    results.push(await run(gh, source(200, m1)));
+  }
+  {
+    const { gh, m1 } = world();
+    gh.faults.set('updateBranch', 'lost-applied');
+    results.push(await run(gh, source(200, m1)));
+  }
+  {
+    const { gh, ready } = behind();
+    await ready;
+    gh.faults.set('createMergeCommit', 'lost-applied');
+    results.push(await maintain(gh));
+    results.push(await maintain(gh));
+  }
+  assert.deepEqual(
+    results.map((r) => r.outcome),
+    ['disabled', 'stopped', 'published', 'no-op', 'stopped', 'stopped', 'published'],
+  );
+  for (const r of results) {
+    assert.deepEqual(parsePublicationResult(serializePublicationResult(r)), r, JSON.stringify(r));
+  }
 });

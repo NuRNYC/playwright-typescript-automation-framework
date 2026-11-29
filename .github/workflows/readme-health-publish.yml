@@ -1,0 +1,152 @@
+name: README health publication
+
+# Manual-only README health publication and explicit integrate-main
+# maintenance (ADR-0013 section 11). NOT ARMED:
+#
+# - the job runs only when dispatched from `main` with `publish: true` AND
+#   the repository variable README_HEALTH_PUBLISH is `enabled` (it is unset);
+# - permissions are read-only, and the script is invoked with
+#   `--activation disabled`, so even a gated run only plans and writes
+#   nothing.
+#
+# Arming it later needs separately approved changes, recorded in ADR-0013
+# section 11: `contents: write` and `pull-requests: write` on the job,
+# `--activation enabled`, the repository setting "Allow GitHub Actions to
+# create and approve pull requests", and the variable.
+#
+# There is no workflow_run trigger: routine publication is never automatic.
+# The job never consumes a dry-run report or any artifact; it recomputes and
+# revalidates the evidence itself through the API.
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'publish (one evaluated run) or integrate-main (maintenance of the open refresh PR)'
+        required: true
+        type: choice
+        options:
+          - publish
+          - integrate-main
+      run_id:
+        description: 'tests.yml run id, for publish only (validated before use)'
+        required: false
+        type: string
+        default: ''
+      run_attempt:
+        description: 'Run attempt, for publish only (validated before use)'
+        required: false
+        type: string
+        default: ''
+      publish:
+        description: 'Explicitly request the publication job'
+        required: true
+        type: boolean
+        default: false
+
+permissions:
+  actions: read
+  contents: read
+
+# One group for every publication and maintenance run; a running operation
+# is never cancelled. This serializes THIS workflow only: it does not stop
+# other repository writers (the maintainer, other workflows or Apps), which
+# the executor's revalidation and non-force branch update guard against only
+# as far as ADR-0013 section 10 describes.
+concurrency:
+  group: readme-health-publication
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: ${{ github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && inputs.publish == true && vars.README_HEALTH_PUBLISH == 'enabled' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      # Trusted code only: the `main` commit this run was dispatched from. No
+      # code from an evaluated run or from any artifact is checked out.
+      - name: Check out trusted main
+        uses: actions/checkout@v7
+        timeout-minutes: 3
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Confirm the trusted checkout
+        timeout-minutes: 1
+        env:
+          TRUSTED_SHA: ${{ github.sha }}
+        run: |
+          head=$(git rev-parse HEAD)
+          if [ "$head" = "$TRUSTED_SHA" ] && [[ "$head" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "publication: checkout is the trusted main commit"
+          else
+            echo "publication: checkout is not the trusted main commit"; exit 1
+          fi
+
+      # The publication code imports only Node built-ins, so no dependency is
+      # installed.
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        timeout-minutes: 3
+        with:
+          node-version-file: '.nvmrc'
+
+      # Inputs reach the script only through the environment and are
+      # validated by `parsePublishArgs` before any network access. The job
+      # token is mapped to the script's single documented credential variable
+      # for this step only (CLAUDE.md, ADR-0013 section 11).
+      - id: publish
+        name: Publish (disabled)
+        timeout-minutes: 10
+        env:
+          README_HEALTH_PUBLISH_TOKEN: ${{ github.token }}
+          MODE: ${{ inputs.mode }}
+          RUN_ID: ${{ inputs.run_id }}
+          RUN_ATTEMPT: ${{ inputs.run_attempt }}
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/readme-health-publication"
+          mkdir -p "$out"
+          prepared_on=$(date -u +%Y-%m-%d)
+          if [ "$MODE" = publish ]; then
+            set -- --mode publish --run-id "$RUN_ID" --run-attempt "$RUN_ATTEMPT"
+          else
+            set -- --mode "$MODE"
+          fi
+          node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON scripts/readme-health-publish.ts \
+            "$@" --prepared-on "$prepared_on" --activation disabled > "$out/result.json"
+          echo "publication: result produced (see the summary for the outcome)"
+
+      - name: Write publication summary
+        if: ${{ !cancelled() }}
+        timeout-minutes: 1
+        env:
+          TRUSTED_SHA: ${{ github.sha }}
+          PUBLISH: ${{ steps.publish.outcome }}
+        run: |
+          result="$RUNNER_TEMP/readme-health-publication/result.json"
+          echo "Trusted execution commit: \`${TRUSTED_SHA}\`." >> "$GITHUB_STEP_SUMMARY"
+          echo >> "$GITHUB_STEP_SUMMARY"
+          summary="$RUNNER_TEMP/readme-health-publication/summary.md"
+          # A failed command or an absent or invalid result says nothing about
+          # writes: never infer that nothing was written.
+          if [ "$PUBLISH" = success ] && [ -f "$result" ] \
+            && node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON scripts/readme-health-publish-summary.ts "$result" > "$summary"; then
+            cat "$summary" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "No valid publication result is available; repository write status is unconfirmed." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      # The aggregate JSON result only.
+      - name: Upload publication result
+        if: ${{ !cancelled() && steps.publish.outcome == 'success' }}
+        timeout-minutes: 2
+        uses: actions/upload-artifact@v7
+        with:
+          name: readme-health-publication-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/readme-health-publication/result.json
+          if-no-files-found: error
+          retention-days: 3

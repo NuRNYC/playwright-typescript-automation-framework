@@ -31,7 +31,11 @@
   Publication wiring (the entry script and the publish job), write
   permissions, the repository-setting change, live validation, maintenance
   support for PRs behind `main`, and every activation step remain
-  **pending** and not approved.
+  **pending** and not approved. Section 11 (C5E-3: the publication entry
+  script, a manual-only publication workflow kept read-only and unarmed,
+  and explicit integrate-main maintenance, with two additive contract
+  changes approved by the maintainer on 2026-11-28) is **implemented and
+  pending maintainer review**. Activation is not accepted.
 - **Date:** 2026-11-28
 - **Scope:** How the README "Test Automation Health" snapshot defined by
   [ADR-0012](0012-readme-test-automation-health.md) may later be refreshed
@@ -868,6 +872,192 @@ approved PR CI against the strict required check, and the
 unattributed-changes rule), maintenance support for an open PR behind
 `main`, and every activation step above. The limitations above stand. No
 publishing capability or write permission exists in any workflow.
+
+> **Amendment (2026-11-28, C5E-3; see section 11).** The maintainer approved
+> two additive changes to the contract above for C5E-3. (A) The transport
+> gains a separate `createMergeCommit` on the same `POST /git/commits`
+> endpoint, accepting exactly two validated, distinct SHA parents and used
+> only by explicit integrate-main maintenance; `createCommit` stays strictly
+> single-parent, and there is still no new endpoint, `POST /merges`, force
+> update, deletion or write to `main`. (B) Branch-history and continuity
+> validation are generalized so that an automation merge of `main` is
+> accepted on later evaluations (section 11). The text above remains the
+> record of C5E-2 as accepted.
+
+### 11. C5E-3: publication wiring and explicit maintenance (implemented, pending review)
+
+Live publication stays **disabled**. Nothing in this section grants a
+write permission, sets the activation variable, changes a repository
+setting or creates a credential.
+
+**Contract change A — merge commits.** `createMergeCommit(message, tree,
+[first, second])` refuses anything but two distinct 40-hex SHAs before any
+request and sends `{ message, tree, parents: [first, second] }` to
+`POST /git/commits` without author, committer or signature fields. It is
+called only from the integrate-main maintenance step.
+
+**Contract change B — history validation.** For the branch's unique
+commits (`compare/main...branch`):
+
+- the comparison must be complete, and the commit list duplicate-free;
+- each commit's first parent is the previous listed commit, and the last
+  listed commit is the exact branch head (an empty list requires the merge
+  base to be the head);
+- the first commit's first parent is **not** assumed to be on `main`
+  because it is unlisted: its ancestry against the pinned `main` tip is
+  read and must be `identical` or an ancestor; otherwise the run stops
+  (`branch-base-not-on-main`), and unknown ancestry stops
+  (`branch-ancestry-unknown`);
+- every two-parent commit's second parent is checked against the pinned
+  `main` tip the same way (unknown ancestry stops), and its parents must be
+  distinct; the planner then requires the automation identity, the exact
+  two-parent shape and a `Readme-Health-Merge: main=<second parent>`
+  trailer, and the executor the signature indicator.
+
+**Continuity.** When an open PR's marker names an older head, continuity is
+taken from this validated first-parent history: the commits after
+`marker.head`, which the planner requires to be automation-shaped, with the
+marker's source equal to the source at that head. When `marker.head` is not
+in that history, no continuity is inferred and the run stops
+(`branch-moved-since-last-publication`); the separate comparison used in
+C5E-2 is removed. All human-edit checks are unchanged.
+
+**Explicit maintenance (`integrate-main`).** `runMaintenance` is a separate
+entry point; routine publication still stops with `maintenance-required`
+whenever its plan would merge, and never invokes this path. Maintenance
+evaluates no new candidate. It requires the planner's integrate-main plan
+for one open refresh PR whose branch has diverged from `main`, a branch
+section re-verified against freshly rendered evidence for its recorded
+source, and the signature indicator on every branch commit. The narrow
+three-way merge:
+
+- `main`'s README must contain valid markers, and its health section must
+  equal the merge base's section byte for byte; otherwise the run stops
+  (`maintenance-conflict`); missing or invalid README states stop
+  (`maintenance-readme-invalid`);
+- the branch's changes are confined to the marked section (planner: only
+  `README.md` changed, bytes outside the markers equal the merge base's);
+- the merged README is `main`'s README with the verified branch section
+  inside the markers, so `main`'s bytes outside the section are preserved;
+- the merged tree is `main`'s tree with only `README.md` replaced; every
+  other entry and the README's regular-file mode (`100644`) must match, and
+  the README blob id is recomputed locally;
+- the commit has parents `[expected branch head, pinned main tip]` in that
+  order, the planner's merge message and trailer, the automation identity
+  and a verified signature, all checked before a non-force branch update;
+- the PR body is then updated to record the new head.
+
+Both histories are preserved: the branch head remains the first parent and
+the main tip the second; nothing is copied over the branch's change.
+Revalidation before every write and lost-response handling are as in
+section 10; after a lost ref update or body update the next run reconciles
+through the planner (the merge already applied is accepted as history; a
+lost body update is repaired from continuity).
+
+**Entry script.** `scripts/readme-health-publish.ts` wires the executor,
+the C5B evaluator, the recorded-source renderer and the transport. Its
+arguments are validated before any network access
+(`src/reporting/readme-publication-cli.ts`):
+
+    --mode publish --run-id <id> --run-attempt <n> --prepared-on <YYYY-MM-DD> --activation <enabled|disabled>
+    --mode integrate-main --prepared-on <YYYY-MM-DD> --activation <enabled|disabled>
+
+Activation defaults to nothing: the flag is required, and only the literal
+`enabled` permits writes. It reads exactly one environment variable,
+`README_HEALTH_PUBLISH_TOKEN` (a dated CLAUDE.md exception), never accepts a
+token as an argument or from a file, and prints one aggregate JSON result
+of fixed codes, integers and validated SHAs; no token, remote error body or
+raw evidence is ever printed. Exit codes: 0 result printed (whatever the
+outcome), 1 token missing or internal error, 2 usage.
+
+The workflow summary renders a result only after a strict parser accepts
+it: exact keys and known codes, completed steps an ordered prefix of the
+planned steps, a reconciliation naming the next unfinished planned step,
+`disabled` and `no-op` with nothing completed or reconciled, and
+`published` with a validated source commit, every planned step completed
+and nothing to reconcile; a `stopped` result keeps any valid partial
+progress. A failed command or an absent or invalid result is reported as
+"No valid publication result is available; repository write status is
+unconfirmed." — zero writes are never inferred from a failure.
+
+**Workflow.** `.github/workflows/readme-health-publish.yml`, separate from
+the unchanged read-only dry-run workflow:
+
+- `workflow_dispatch` only (inputs `mode`, `run_id`, `run_attempt`,
+  `publish`), never `workflow_run`;
+- the job runs only on `main`, with the `publish` input `true` **and**
+  `vars.README_HEALTH_PUBLISH == 'enabled'`; the variable is unset;
+- permissions stay `actions: read`, `contents: read` at workflow and job
+  level, and the script is invoked with `--activation disabled`, so even a
+  gated run only plans;
+- checkout of `github.sha` with `persist-credentials: false`, confirmed
+  before use; no dependency install; no evaluated-run or artifact code is
+  executed, and no dry-run report is consumed — the job recomputes and
+  revalidates the evidence itself;
+- the job token is mapped to `README_HEALTH_PUBLISH_TOKEN` in the publish
+  step only; inputs reach the shell through the environment;
+- one concurrency group, `readme-health-publication`, for every
+  publication and maintenance run, `cancel-in-progress: false`.
+  Concurrency serializes this workflow's runs only; it does not stop other
+  repository writers (the maintainer, other workflows or Apps), which the
+  revalidation and the non-force update guard against only as far as
+  section 10 describes.
+
+**Exact future change to arm publication** (each part needs separate
+approval; not made here):
+
+```yaml
+# .github/workflows/readme-health-publish.yml, job `publish`
+permissions:
+  actions: read
+  contents: write
+  pull-requests: write
+# and in the publish step:
+--activation enabled
+```
+
+plus enabling "Allow GitHub Actions to create and approve pull requests"
+and setting `README_HEALTH_PUBLISH=enabled`. Guard tests currently forbid
+all three repository-side parts.
+
+**Tests.** Synthetic only:
+
+- maintenance: a merge keeping both histories, followed by a successful
+  routine evaluation and a no-op; changed badges and text outside the
+  section preserved from `main`; repeated cycles; disabled planning;
+  not-applicable without a PR; conflict refusal (enabled and disabled);
+  unverifiable or altered recorded sections; lost ref-update, body-update
+  and merge-commit responses with safe recovery; concurrent changes and a
+  refused non-force update; an unsigned created merge never referenced;
+- history: an unlisted first parent that is not on `main`, unknown
+  ancestry, duplicate listings, a marker head outside the validated
+  history, and human or unauthorized merge shapes (a human merge, a merge
+  without or with a wrong trailer, a second parent off `main`), each in
+  both routine and maintenance modes;
+- the transport's two-parent function and unchanged single-parent commits;
+- arguments validated before any request, a missing token, disabled
+  operation and aggregate output free of token and remote error text, and
+  the strict result parser and summary;
+- the publication workflow's gates, read-only permissions, disabled
+  invocation, concurrency, pinned checkout and single token mapping, and
+  the dry-run workflow's separation;
+- guard tests, deliberately updated: wiring is permitted only in the
+  publication workflow and its two scripts, while `contents: write`,
+  `pull-requests: write`, `write-all` and `--activation enabled` stay
+  forbidden in every workflow.
+
+**Remaining limitations.**
+
+- Non-atomicity: GitHub offers no compare-and-swap for trees, commits or
+  PR bodies; the window between the last revalidation and each write
+  remains (section 10). The non-force ref update is the only guarded write.
+- A maintenance merge needs the recorded source's evidence; once it has
+  expired, maintenance stops (`recorded-source-unverifiable`).
+- Main changing the health section itself (for example a manual refresh on
+  `main`) is a conflict; it is never resolved automatically.
+- Not yet observed live: attribution and signing of API-created
+  `GITHUB_TOKEN` commits and merges, approval of PR CI, the strict required
+  check after approval, and the unattributed-changes rule.
 
 ## Consequences
 
