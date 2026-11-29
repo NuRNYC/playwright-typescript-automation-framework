@@ -69,7 +69,8 @@ job summary and artifact (docs/adr/0012-readme-test-automation-health.md).
     level stays read-only. Setting the variable, the repository setting and
     each live activation step need separate approval
     (`docs/readme-health-activation-runbook.md`).
-  - `scripts/orchestrate.ts` (ADR-0014, proposed; not yet implemented) is the
+  - `scripts/orchestrate.ts` (ADR-0014, proposed; only the offline `validate`
+    command is implemented, and it reads only `HOME`) is the
     only module allowed to retrieve the OpenAI key, and only from the macOS
     Keychain item with service `openai-api-playwright-qe-orchestrator` and
     account `OPENAI_API_KEY`, via `/usr/bin/security`. It holds the value in
