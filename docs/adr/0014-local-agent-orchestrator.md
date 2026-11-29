@@ -16,8 +16,9 @@
 - **Scope:** A local, operator-run TypeScript command that takes one Markdown
   task note, asks the OpenAI Responses API for a plan and a review, asks
   Claude Code to implement an approved plan in an isolated Git worktree,
-  verifies the result independently, and reports status back to the task
-  note. Local tooling only: it never runs in CI, and it changes no existing
+  verifies the result independently, and reports status through its own
+  `status` command and a per-run summary note (_revision — proposed_).
+  Local tooling only: it never runs in CI, and it changes no existing
   workflow, test, branch protection, required check or ADR.
 - **Implementation:** none. This change records the design and the narrow
   `CLAUDE.md` exception the design needs. No runtime code, package, test,
@@ -96,7 +97,7 @@ The orchestrator lives in this repository:
   variables in section 6. It parses arguments, wires real side effects and
   prints one result.
 - `src/orchestrator/` — pure modules with injected side effects and
-  co-located `*.test.ts` files: task-note parsing and status write-back, the
+  co-located `*.test.ts` files: read-only task-note parsing, the
   lifecycle transition table, plan canonicalization and digests, the path
   policy, the credential scanner, the run store, redaction, the child
   environments, the OpenAI client, the Claude runner, the worktree manager,
@@ -120,18 +121,21 @@ Human decisions.
 | Field               | Meaning                                                                                                                                                                                                                                                                                                                                                           |
 | ------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `task_id`           | Required; lowercase letters, digits and hyphens. Names the branch and the run directory. Empty is rejected.                                                                                                                                                                                                                                                       |
-| `status`            | Lifecycle state (section 3). The human sets `draft` and `ready`; every other value is set by the orchestrator.                                                                                                                                                                                                                                                    |
+| `status`            | Set by the human: `draft` or `ready`. The orchestrator reads it and starts a run only from `ready`; it never writes it. The run's lifecycle state (section 3) is kept in the run record and shown by `orchestrate status` (_revision — proposed_).                                                                                                                |
 | `repository`        | Must name this repository; anything else is rejected.                                                                                                                                                                                                                                                                                                             |
 | `base_branch`       | Resolved as `origin/<base_branch>`; the resolved commit is recorded and used for the whole run.                                                                                                                                                                                                                                                                   |
 | `risk`              | `normal` or `high`. With `normal`, the first implementation round starts on plan approval and repair rounds run automatically, up to the limit. With `high`, **every** round, the first implementation round and each repair round, waits in `awaiting_round_approval` for its own human approval; nothing runs automatically (section 3, _revision — proposed_). |
 | `allowed_paths`     | Repository-relative path patterns the task may change (section 9). **An empty list means read-only / plan-only**: any change at all is a violation. It never means unrestricted writes.                                                                                                                                                                           |
 | `max_repair_rounds` | 0, 1 or 2. The note may lower the limit but never raise it above 2.                                                                                                                                                                                                                                                                                               |
 
-The orchestrator may change **only the `status` frontmatter field** of the
-task note, and may create one new summary note per run, limited to the
-allow-listed fields in section 12 _(revision — proposed; replaces
-"sanitized summary")_. It preserves every other byte of the note and all
-other vault content.
+_(Revision — proposed; replaces the original status-mirroring design.)_
+In the initial rollout the orchestrator **only reads** the task note; it
+never writes to it. A run starts only when the note's `status` is `ready`.
+After that, the current run state is kept in the run record and shown by
+`orchestrate status`; the note's `status` field is not updated
+(section 12). The orchestrator may create one new summary note per run,
+limited to the allow-listed fields in section 12 _(revision — proposed;
+replaces "sanitized summary")_. It changes no other vault content.
 
 ### 3. Lifecycle and plan approval
 
@@ -194,10 +198,11 @@ any state ─(abort command)→ cancelled
   pending approval, a stale run (any of these checks failing) or more than
   one pending run for the task is a refusal with a fixed reason code.
 
-  On success it appends an `approved` event carrying all five values, then
-  the orchestrator sets the note's `status` to `plan_approved`. Editing the
-  note's `status` by hand is not an approval: a status that disagrees with
-  the run state stops the run (section 12).
+  On success it appends an `approved` event carrying all five values, and
+  the run's state becomes `plan_approved` in the run record. _(Revision —
+  proposed.)_ The note's `status` is not changed (section 12). Editing the
+  note's `status` by hand is never an approval and never changes the run's
+  state.
 
 - **How the human verifies what they approve.**
   `orchestrate show-plan --run-id <run_id>` prints the plan in readable form with its digest,
@@ -230,11 +235,50 @@ any state ─(abort command)→ cancelled
   with the approval event. Any mismatch
   moves the run to `approval_invalidated`; a new plan and a new approval are
   required. Approval never carries over to another run.
-- **Event log.** Every transition is appended to `events.jsonl` (fsync)
-  before `state.json` is written and before the note is mirrored. Each
-  event records the SHA-256 of the previous event, so truncation or edits
-  are detectable. This is tamper-evident, not tamper-proof: anyone with the
-  operator's file access can rewrite the whole log.
+- **Event log** _(revision — proposed)_. Every transition is appended to
+  `events.jsonl` and fsynced before `state.json` is written. Each event
+  carries a sequence number starting at 0, the SHA-256 of the previous
+  event's bytes (`prev_hash`; a fixed zero value for event 0), and its own
+  payload. After each append, `state.json` records the **anchor**: the
+  last event's sequence number and SHA-256. `state.json` is written to a
+  temporary file, fsynced and renamed.
+  - **What the chain alone detects:** a changed, removed, reordered or
+    inserted event anywhere **before** the last event, because the next
+    event's `prev_hash` no longer matches; a sequence gap; and a partial or
+    malformed trailing line (a torn write).
+  - **What the chain alone cannot detect:** removal of one or more
+    complete events from the end. What remains is a valid prefix. Nor can
+    it detect a change to the last event, which no later event references.
+  - **What the anchor adds:** a log whose last sequence number or hash
+    differs from the anchor in `state.json` is detected. That covers a
+    missing final event, a changed final event and an extra event.
+  - **What the design cannot detect:** a consistent rewrite of both files,
+    for example truncating the log and rewriting `state.json` to the
+    matching anchor, or replacing the whole run directory. Any process
+    running as the operator can do this, including the Claude Code child
+    while containment is not established (open question 11). The log is
+    tamper-evident against accidental truncation, torn writes and partial
+    edits; it is not tamper-proof against the operator's own processes.
+  - **Fail-closed resume.** `resume`, and every command that acts on a
+    run (including `approve` and `approve-round`), first verifies the whole
+    chain and compares its end with the anchor. It refuses to continue, and
+    treats the run as `blocked` with reason `run_record_inconsistent`,
+    when any of the following holds. Nothing is appended to an
+    inconsistent log; `status` reports the reason instead of a state.
+    - the chain fails verification at any point;
+    - the log's end and the anchor disagree in either direction. This
+      includes a crash between the event append and the `state.json`
+      write: that case is not repaired automatically;
+    - `state.json` is missing, unreadable or malformed;
+    - the state does not follow from the last event by the lifecycle
+      table (section 3).
+
+    It also refuses, with reason `approval_not_established`, to start or
+    continue any round unless a verified `approved` event (and, for a
+    high-risk round, a verified `round_approved` event for that round) is
+    present in the chain, and its digests still match the recomputed
+    values. A refused run is never repaired in place: the human starts a
+    new run, which needs a new plan and a new approval.
 
 ### 4. Worktrees and Git
 
@@ -1031,8 +1075,8 @@ not replace them.
   review, cost ledger, inventories and evidence hashes. Nothing from a run
   directory is ever committed.
 - Task text, plan text, diffs, command output and model output stay in the
-  run directory. The vault receives only the `status` update and the
-  allow-listed summary (section 12).
+  run directory. The vault receives only the allow-listed summary note
+  (section 12; _revision — proposed_).
 - Claude Code's own session transcript is stored by Claude Code under the
   operator's home directory. It is outside this boundary (open question 6).
 
@@ -1060,26 +1104,41 @@ orchestrator never creates vault directories.
 - Any `..` in the given path, any symlink component on the way, or any
   failed check stops the run before anything is read into a prompt.
 
-**Status update.** The update is atomic and keeps every other byte.
+**Status write-back is deferred** _(revision — proposed; changes the
+original status-mirroring design, flagged for the maintainer)_.
 
-1. Read the note's bytes and record their SHA-256.
-2. Check that the file starts with a `---` frontmatter line and has a
-   closing `---` line.
-3. Check that the frontmatter has exactly one `status:` line.
-4. Check that its current value equals the state the run expects.
-5. Replace only the value bytes on that line. A pure check confirms that the
-   new bytes equal the old ones outside that span.
-6. Immediately before writing, read the note again. If its digest has
-   changed, nothing is written: the run records `note_changed` and pauses
-   for the human.
-7. Write the new bytes to a temporary file in the same directory. The file
-   is created exclusively, with no symlink following and the note's own
-   mode, then fsynced and renamed over the note. Fsync the directory.
+The earlier design mirrored each run state into the note's `status` field:
+read the note, check its digest, rewrite one value in a temporary file,
+check the digest again, then rename the temporary file over the note. That
+design cannot keep its promise to preserve every other byte. An editor,
+Obsidian or a sync client can save the note **after** the final digest
+check and **before** the rename. The rename then replaces the note with
+the orchestrator's copy, and the human's save is silently lost. An editor
+holding the old text can also save over the orchestrator's change. No
+digest check before a rename closes that window. The design also has no
+lock that editors and sync clients are known to honour for these files.
 
-The rename replaces the file's inode, so extended attributes are not
-carried over. A note in any unexpected form fails closed with no write,
-including one with a missing or duplicate `status`, a status value that
-does not match, or broken frontmatter.
+For the initial rollout:
+
+- The orchestrator **reads** the task note and never writes to it, in any
+  state or on any error.
+- The run's current state is kept only in the run record (`state.json`
+  and `events.jsonl`, section 3) and is shown by
+  `orchestrate status --run-id <run_id>`, or for every run of a task by
+  `orchestrate status --task <note>`.
+- The note's `status` field stays as the human set it. The orchestrator
+  reads it only to require `ready` before a run starts; it never treats it
+  as the run's state or as an approval.
+- A note that changes after the run starts is detected through the task
+  input digest (section 3) before every round, as before.
+
+Automatic status write-back may be reconsidered only after a mechanism is
+demonstrated that preserves concurrent edits, with a recorded test in which
+an editor saves during every step of the write (open question 16). Until
+then it is not implemented.
+
+The trade-off: the note no longer shows progress at a glance. The human
+runs `orchestrate status` or opens the summary note instead.
 
 **Summary content** _(revision — proposed)_. The summary is an
 allow-listed record, not a sanitized copy. It is rendered from a fixed
@@ -1130,14 +1189,14 @@ created.
 
 ### 13. Staged rollout
 
-| Phase | Scope                                                                                                                                                                                                                                                                                                                                                                                                                                                | Accepted when                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
-| ----- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 0     | This ADR and the `CLAUDE.md` exception.                                                                                                                                                                                                                                                                                                                                                                                                              | Maintainer approves the pull request.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
-| 1     | Offline core: note parsing and status write-back against temporary directories, lifecycle, digests and approval binding, path policy, inventories, scanner, redaction, summary renderer, run store, child environments, budget ledger, fake clients; `validate`, `status`, `show-plan`, `show-round`, `approve` and `approve-round` commands. No network, no Keychain call, no model call, no dependency install.                                    | Unit tests cover the cases listed under the table. `npm run verify` passes.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
-| 2     | Separately approved live planning call: Keychain retrieval and one OpenAI plan for a sample note. No worktree, no Claude run.                                                                                                                                                                                                                                                                                                                        | A schema-valid plan with a matching digest. The reservation and the reported usage are recorded, and reported output tokens do not exceed `max_output_tokens`. A recorded search finds no key value in the artifacts or the note.                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
-| 3a    | Separately approved isolation probe (below).                                                                                                                                                                                                                                                                                                                                                                                                         | Every probe criterion passes and is recorded. A mechanism is approved.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
-| 3b    | Implementation: worktree, dependency provisioning, Claude run, independent verification, OpenAI review, repairs with the high-risk gate; changes left uncommitted. Starts only after 3a, after a containment method is approved and demonstrated (open question 11), and after the npm isolation check (open question 12) passes, and after tool protection against same-user writes is chosen and verified (open question 15, revision — proposed). | The containment demonstration is recorded: a deliberately detached descendant of the child (new session, delayed write of a canary file into the worktree) is either prevented from writing or causes `writer_may_be_active`. The npm check shows that `npm config get userconfig`, `globalconfig` and `cache` return the per-run paths; only those paths are recorded, never any configuration value. A docs-only task reaches `ready_for_review`. An out-of-scope edit is `blocked`. A high-risk task stops in `awaiting_round_approval` before round 0 and before each repair. A forced failure pauses after two rounds. An interrupted run resumes. The shared checkout is unchanged. |
-| 4     | Optional GitHub automation (push, draft pull request). Needs its own ADR amendment.                                                                                                                                                                                                                                                                                                                                                                  | Defined when proposed.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| Phase | Scope                                                                                                                                                                                                                                                                                                                                                                                                                                                | Accepted when                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| ----- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 0     | This ADR and the `CLAUDE.md` exception.                                                                                                                                                                                                                                                                                                                                                                                                              | Maintainer approves the pull request.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| 1     | Offline core: read-only note parsing against temporary directories, lifecycle, digests and approval binding, path policy, inventories, scanner, redaction, summary renderer, run store, child environments, budget ledger, fake clients; `validate`, `status`, `show-plan`, `show-round`, `approve` and `approve-round` commands. No network, no Keychain call, no model call, no dependency install.                                                | Unit tests cover the cases listed under the table. `npm run verify` passes.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| 2     | Separately approved live planning call: Keychain retrieval and one OpenAI plan for a sample note. No worktree, no Claude run.                                                                                                                                                                                                                                                                                                                        | A schema-valid plan with a matching digest. The reservation and the reported usage are recorded, and reported output tokens do not exceed `max_output_tokens`. A recorded search finds no key value in the artifacts or the note.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| 3a    | Separately approved isolation probe (below).                                                                                                                                                                                                                                                                                                                                                                                                         | Every probe criterion passes and is recorded. A mechanism is approved.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| 3b    | Implementation: worktree, dependency provisioning, Claude run, independent verification, OpenAI review, repairs with the high-risk gate; changes left uncommitted. Starts only after 3a, after a containment method is approved and demonstrated (open question 11), and after the npm isolation check (open question 12) passes, and after tool protection against same-user writes is chosen and verified (open question 15, revision — proposed). | The containment demonstration is recorded: a deliberately detached descendant of the child (new session, delayed write of a canary file into the worktree) is either prevented from writing or causes `writer_may_be_active`. The npm check shows that `npm config get userconfig`, `globalconfig` and `cache` return the per-run paths; only those paths are recorded, never any configuration value. A docs-only task reaches `ready_for_review`. An out-of-scope edit is `blocked`. A high-risk task stops in `awaiting_round_approval` before round 0 and before each repair. A forced failure pauses after two rounds. An interrupted run resumes only when its event log matches the anchor in `state.json` (_revision — proposed_). The task note's bytes are unchanged after every run (_revision — proposed_). The shared checkout is unchanged. |
+| 4     | Optional GitHub automation (push, draft pull request). Needs its own ADR amendment.                                                                                                                                                                                                                                                                                                                                                                  | Defined when proposed.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
 
 Phase 1 unit tests must cover:
 
@@ -1210,10 +1269,24 @@ Phase 1 unit tests must cover:
       `.npmrc`;
     - a nested `npm run` inside the fixture script records the same result;
 - constructed `PATH` _(revision — proposed)_:
-  - the environment builder receives the caller's environment as an
-    injected value. With a synthetic caller `PATH`, no child environment
-    contains that `PATH` or any of its entries, and the `security` child
-    has no `PATH` at all;
+  - _(revision — proposed)_ the environment builder receives the caller's
+    environment as an injected value. With a synthetic caller `PATH` that
+    contains `/usr/bin`, `/bin`, the approved tools' directories and a
+    caller-only canary directory:
+    - the `npm` child's `PATH` is exactly `<run>/bin/npm:/usr/bin:/bin`,
+      in that order;
+    - the `git` child's `PATH` is exactly `<run>/bin/git:/usr/bin:/bin`,
+      in that order;
+    - the `claude` child's `PATH` is exactly
+      `<run>/bin/claude:/usr/bin:/bin`, in that order;
+    - the `security` child has no `PATH` variable at all;
+    - no child's `PATH` contains the caller-only canary directory, and
+      none equals the caller's `PATH` string.
+
+    `/usr/bin` and `/bin` appear because they are in the constructed
+    value, not because they were in the caller's `PATH`; the assertions
+    are exact equality, not a filter over caller entries;
+
   - each child's `PATH` equals its row in section 6 exactly, and its
     per-run tool directory holds exactly the listed symlinks, each pointing
     at an approved path;
@@ -1261,9 +1334,9 @@ Phase 1 unit tests must cover:
         `node-gyp-bin`, then `<run>/bin/npm:/usr/bin:/bin`;
       - the nested script's `PATH` equals exactly the same additions
         followed by the outer script's `PATH`;
-      - no entry is the canary directory or any other caller `PATH` entry
-        that is not `/usr/bin` or `/bin`, and an entry that is not in the
-        expected list fails the test;
+      - _(revision — proposed)_ neither value contains the caller-only
+        canary directory. Because both assertions above are exact,
+        ordered equality, any other unexpected entry also fails the test;
       - no marker file exists afterwards;
       - before npm starts, the ancestor check finds no `node_modules` in the
         fixture's ancestors; if it does, the test fails as a setup error
@@ -1272,8 +1345,25 @@ Phase 1 unit tests must cover:
 - `C1`–`C4` and unscanned files, with no matched text in any output;
 - summary fields rejected or omitted when they fail their type, and no free
   text rendered;
-- summary collision, and a changed note before the status write;
+- summary collision; and _(revision — proposed)_ no code path, in any state
+  or on any error, opens the task note for writing, and the note's bytes
+  are unchanged after every run;
 - interrupted recovery;
+- event log and resume _(revision — proposed)_, each offline against a
+  temporary run directory:
+  - **missing final event:** the last complete event is removed from
+    `events.jsonl`, leaving a valid prefix; `resume`, `approve` and
+    `approve-round` refuse with `run_record_inconsistent` because the log
+    end no longer matches the anchor, and nothing is appended;
+  - a changed final event, a changed or removed middle event, a sequence
+    gap, a torn trailing line, an extra event beyond the anchor, and a
+    missing or malformed `state.json` each refuse the same way;
+  - a state that does not follow from the last event refuses the same way;
+  - a run whose chain verifies but lacks a verified `approved` event, or
+    a high-risk round lacking its `round_approved` event, refuses to start
+    the round with `approval_not_established`;
+  - a test records, as a known limitation, that a log truncated together
+    with a matching rewrite of the anchor is accepted;
 - every refusal reason in section 8;
 - illegal transitions.
 
@@ -1385,6 +1475,7 @@ deployment. The maintainer approves every merge.
 | 13  | Where the per-user state area, and so each worktree, lives, and whether any of its ancestor directories contains `node_modules` _(revision — proposed)_.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               | npm puts every ancestor's `node_modules/.bin` on the scripts' `PATH`; the ancestor check blocks the run if one exists.                                                                                                                                            | Choose the location. Whether an ancestor holds `node_modules` has not been checked.                                                                                                                                                                                                                                                                         |
 | 14  | The constructed `PATH` (section 6) _(revision — proposed)_: the approved absolute paths of `git`, `node`, `npm` and `claude`, kept in the operator's per-user configuration; whether npm `11.19.1` runs through a per-run symlink; whether `/usr/bin/git` and Claude Code work with `<run>/bin/…:/usr/bin:/bin`; whether Claude Code `2.1.332` completes the probed operations with no `node` on `PATH`, and whether a marker `node` runs in the instrumented case, recorded as two separate observations scoped to that version and those operations; read-only inspection shows only that its launcher is a native executable needing no `node` to start, and an absent marker cannot show that Claude Code never searched for `node` (Phase 3a criterion 8) _(revision — proposed)_; and how the Phase 1 fixture test locates the approved npm without reading the caller's `PATH`. | Until the npm part passes the Phase 1 fixture test, Phase 1 is not accepted and no phase runs npm in a worktree. Until the Claude part passes the Phase 3a probe and the `git` part is shown, Phase 3 is blocked. The caller's full `PATH` is never the fallback. | Approve the trusted-directory lists and record the approved tool paths. If a tool needs a further directory, that is a revision of this list, reviewed on its own.                                                                                                                                                                                          |
 | 15  | **Tool integrity** _(revision — proposed)_: how the approved tools, and every file they load, are protected from modification by the operator's own processes, including the Claude Code child and npm scripts running child-written code. Tool validation (section 6) accepts operator-owned tools, and Node, npm and Claude Code are currently installed under the operator's home, so a same-user child can modify them. This is separate from containment (open question 11).                                                                                                                                                                                                                                                                                                                                                                                                      | Without protection, a compromised or malicious child could alter a tool, or a file it loads, that a later child, a later run or the operator then uses. Phase 3 is blocked. No runtime evidence exists.                                                           | Choose a method and verify it before Phase 3b. `root`-owned tools address this only if each tool's whole installation and every directory above it are `root`-owned and not writable by the operator. OS-level isolation that keeps the child's writes inside the worktree would also address it. `root`-owned tools alone do not resolve open question 11. |
+| 16  | Whether, and how, the orchestrator may write run status back into the task note without losing a concurrent edit by an editor or sync client _(revision — proposed)_.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  | Until decided, the note is read-only and progress is seen through `orchestrate status` and the summary note. This changes the original status-mirroring design.                                                                                                   | Keep write-back deferred, or approve a candidate mechanism together with a recorded test in which an editor saves during every step of the write.                                                                                                                                                                                                           |
 
 ## Consequences
 
@@ -1408,6 +1499,12 @@ deployment. The maintainer approves every merge.
 - npm never sees the operator's home or user configuration; a project or
   built-in npm configuration file blocks the run unread
   _(revision — proposed)_.
+- The task note is read-only in the initial rollout; run progress is seen
+  through `orchestrate status` and the summary note, not the note's
+  `status` field _(revision — proposed)_.
+- The event log detects truncation and partial edits against its anchor,
+  but not a consistent same-user rewrite of the run record
+  _(revision — proposed)_.
 - Child runs depend on the maintainer's Claude Code sign-in and fail closed
   when it lapses.
 
@@ -1421,6 +1518,9 @@ deployment. The maintainer approves every merge.
   every credential variable the operator happens to have set.
 - **`--bare` for child runs.** Rejected: it requires an API key in the
   child environment.
+- **Atomic status write-back by temporary file and rename.** Deferred:
+  an editor can save between the last digest check and the rename, and
+  that save is lost (section 12, _revision — proposed_).
 - **Approval by editing the note's `status` to `approved`.** Rejected: it
   binds to no particular plan and cannot detect later edits.
 - **Approval by task and digest without a run id.** Rejected: ambiguous
