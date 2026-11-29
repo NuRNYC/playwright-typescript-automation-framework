@@ -58,15 +58,17 @@ job summary and artifact (docs/adr/0012-readme-test-automation-health.md).
     evaluate step maps the job's read-only `github.token` (`actions: read`,
     `contents: read`) to it. No stored secret is used.
   - `scripts/readme-health-publish.ts` (ADR-0013 C5E-3, accepted 2026-11-29) reads
-    only `README_HEALTH_PUBLISH_TOKEN`, for README health publication and
-    explicit integrate-main maintenance. Writes happen only with
-    `--activation enabled`. In `.github/workflows/readme-health-publish.yml`
-    (manual dispatch only, gated by a `publish` input and the
-    `README_HEALTH_PUBLISH` variable, which is unset) only the publish step
-    maps the job's `github.token` to it. That job is read-only
-    (`actions: read`, `contents: read`) and passes `--activation disabled`.
-    Granting write permissions or enabling activation needs separate
-    approval.
+    only `README_HEALTH_PUBLISH_TOKEN`, for README health publication,
+    explicit integrate-main maintenance and the object-only preflight
+    (C5E-4, pending review). Writes happen only with `--activation enabled`.
+    In `.github/workflows/readme-health-publish.yml` (manual dispatch only,
+    gated by a `publish` input and the `README_HEALTH_PUBLISH` variable, which
+    is unset) only the publish step maps the job's `github.token` to it. That
+    job is the only one allowed `contents: write` and `pull-requests: write`
+    (plus `actions: read`) and passes `--activation enabled`; the workflow
+    level stays read-only. Setting the variable, the repository setting and
+    each live activation step need separate approval
+    (`docs/readme-health-activation-runbook.md`).
 
   A new exception needs an ADR or an amendment. Never print, log or store the
   token, and never accept it as an argument or from a file.

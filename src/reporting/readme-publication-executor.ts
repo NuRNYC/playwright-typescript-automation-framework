@@ -1058,3 +1058,197 @@ function pullMatches(p: PullState, head: string, body: string): boolean {
 export function serializePublicationResult(result: PublicationResult): string {
   return `${JSON.stringify(result, null, 2)}\n`;
 }
+
+/* ------------------------------------------------------------------ *
+ * Object-only preflight (ADR-0013 section 12)
+ * ------------------------------------------------------------------ */
+
+export const PREFLIGHT_REASONS = [
+  'preflight-disabled',
+  'state-unavailable',
+  'preflight-tree-mismatch',
+  'preflight-parents-mismatch',
+  'preflight-message-mismatch',
+  'preflight-identity-mismatch',
+  'preflight-signature-unverified',
+  'write-rejected',
+  'write-outcome-unknown',
+  'preflight-state-changed',
+] as const;
+export type PreflightReason = (typeof PREFLIGHT_REASONS)[number];
+
+export const PREFLIGHT_OBJECT_STATES = [
+  'not-attempted',
+  'created-valid',
+  'created-invalid',
+  'rejected',
+  'unknown',
+] as const;
+export type PreflightObjectState = (typeof PREFLIGHT_OBJECT_STATES)[number];
+
+export interface PreflightResult {
+  readonly kind: 'readme-health-preflight';
+  readonly outcome: 'passed' | 'failed' | 'stopped' | 'disabled';
+  readonly reasons: readonly PreflightReason[];
+  /** The pinned `main` tip the objects were built on; null when unread. */
+  readonly mainSha: string | null;
+  readonly objects: {
+    readonly tree: PreflightObjectState;
+    readonly singleParent: PreflightObjectState;
+    readonly twoParent: PreflightObjectState;
+  };
+}
+
+export interface PreflightRequest {
+  /** The explicit switch. Anything other than `enabled` creates nothing. */
+  readonly activation: 'enabled' | 'disabled';
+}
+
+export function preflightMessage(kind: 'single' | 'merge', mainSha: string): string {
+  return `README health preflight: unreferenced ${kind === 'single' ? 'single-parent' : 'two-parent'} object\n\nReadme-Health-Preflight: kind=${kind} main=${mainSha}\n`;
+}
+
+/** Every ref and PR fact the preflight must leave untouched. */
+async function snapshot(reads: PublicationReads): Promise<string> {
+  const main = need(await reads.mainTip());
+  const branch = need(await reads.branchTip());
+  const pulls = need(await reads.listPulls()).pulls;
+  return JSON.stringify({
+    main,
+    branch,
+    pulls: pulls.map((p) => [p.number, p.state, p.merged, p.headRef, p.baseRef, p.headSha, p.body]),
+  });
+}
+
+/** Which strict expectations a created commit fails; empty means valid. */
+function commitProblems(
+  c: CreatedCommit,
+  tree: string,
+  parents: readonly string[],
+  message: string,
+): PreflightReason[] {
+  const problems: PreflightReason[] = [];
+  if (c.tree !== tree) problems.push('preflight-tree-mismatch');
+  if (c.parents.length !== parents.length || !c.parents.every((p, i) => p === parents[i])) {
+    problems.push('preflight-parents-mismatch');
+  }
+  if (c.message !== message) problems.push('preflight-message-mismatch');
+  if (
+    c.authorName !== AUTOMATION_IDENTITY.name ||
+    c.authorEmail !== AUTOMATION_IDENTITY.email ||
+    c.committerName !== AUTOMATION_IDENTITY.name ||
+    c.committerEmail !== AUTOMATION_IDENTITY.email
+  ) {
+    problems.push('preflight-identity-mismatch');
+  }
+  if (!c.verified) problems.push('preflight-signature-unverified');
+  return problems;
+}
+
+/**
+ * Creates only unreferenced objects on the pinned `main` tip — a tree equal
+ * to `main`'s, a single-parent commit and a two-parent commit — and
+ * validates them with the same expectations as real publication. Never
+ * creates or moves a ref, never opens or edits a pull request, never
+ * retries. `createMergeCommit` is used here for an unreferenced object only.
+ */
+export async function runPreflight(
+  request: PreflightRequest,
+  deps: Pick<PublicationDeps, 'reads' | 'writes'>,
+): Promise<PreflightResult> {
+  const { reads, writes } = deps;
+  let mainSha: string | null = null;
+  const objects: {
+    tree: PreflightObjectState;
+    singleParent: PreflightObjectState;
+    twoParent: PreflightObjectState;
+  } = { tree: 'not-attempted', singleParent: 'not-attempted', twoParent: 'not-attempted' };
+  const reasons: PreflightReason[] = [];
+  const done = (outcome: PreflightResult['outcome']): PreflightResult => ({
+    kind: 'readme-health-preflight',
+    outcome,
+    reasons: [...new Set(reasons)],
+    mainSha,
+    objects: { ...objects },
+  });
+
+  try {
+    const main = need(await reads.mainTip());
+    if (!SHA.test(main)) throw new Stop('state-unavailable');
+    mainSha = main;
+    if (request.activation !== 'enabled') {
+      reasons.push('preflight-disabled');
+      return done('disabled');
+    }
+    const before = await snapshot(reads);
+    const mainTree = need(await reads.commitTree(main));
+    const entries = need(await reads.tree(mainTree));
+    const readme = need(await reads.readme(main));
+    const pinned = async (): Promise<void> => {
+      if ((await snapshot(reads)) !== before) throw new Stop('state-changed-before-write');
+    };
+
+    // 1. Tree: main's own tree rebuilt from the unchanged README.
+    await pinned();
+    const t = await writes.createTree(mainTree, readme);
+    if (t.status !== 'ok') {
+      objects.tree = t.status;
+      reasons.push(t.status === 'rejected' ? 'write-rejected' : 'write-outcome-unknown');
+      return done('stopped');
+    }
+    const treeValid = t.value.sha === mainTree && treeMatches(entries, t.value.entries, readme);
+    objects.tree = treeValid ? 'created-valid' : 'created-invalid';
+    if (!treeValid) {
+      reasons.push('preflight-tree-mismatch');
+      return done('failed');
+    }
+
+    // 2. Single-parent commit on the main tip.
+    await pinned();
+    const singleMessage = preflightMessage('single', main);
+    const single = await writes.createCommit(singleMessage, mainTree, main);
+    if (single.status !== 'ok') {
+      objects.singleParent = single.status;
+      reasons.push(single.status === 'rejected' ? 'write-rejected' : 'write-outcome-unknown');
+      return done('stopped');
+    }
+    const singleProblems = commitProblems(single.value, mainTree, [main], singleMessage);
+    objects.singleParent = singleProblems.length === 0 ? 'created-valid' : 'created-invalid';
+    reasons.push(...singleProblems);
+    // Fail fast: an invalid single-parent commit ends the preflight; no
+    // two-parent commit is attempted.
+    if (singleProblems.length > 0) return done('failed');
+
+    // 3. Two-parent commit: [that commit, main tip], as maintenance orders them.
+    await pinned();
+    const mergeMessage = preflightMessage('merge', main);
+    const parents = [single.value.sha, main] as const;
+    const merge = await writes.createMergeCommit(mergeMessage, mainTree, parents);
+    if (merge.status !== 'ok') {
+      objects.twoParent = merge.status;
+      reasons.push(merge.status === 'rejected' ? 'write-rejected' : 'write-outcome-unknown');
+      return done('stopped');
+    }
+    const mergeProblems = commitProblems(merge.value, mainTree, parents, mergeMessage);
+    objects.twoParent = mergeProblems.length === 0 ? 'created-valid' : 'created-invalid';
+    reasons.push(...mergeProblems);
+
+    // 4. Nothing referenced anything: refs and PRs are exactly as before.
+    if ((await snapshot(reads)) !== before) reasons.push('preflight-state-changed');
+    return done(reasons.length === 0 ? 'passed' : 'failed');
+  } catch (error) {
+    if (error instanceof Stop) {
+      reasons.push(
+        error.reason === 'state-changed-before-write'
+          ? 'preflight-state-changed'
+          : 'state-unavailable',
+      );
+      return done('stopped');
+    }
+    throw error;
+  }
+}
+
+export function serializePreflightResult(result: PreflightResult): string {
+  return `${JSON.stringify(result, null, 2)}\n`;
+}

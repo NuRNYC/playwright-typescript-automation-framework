@@ -1,32 +1,31 @@
 name: README health publication
 
-# Manual-only README health publication and explicit integrate-main
-# maintenance (ADR-0013 section 11). NOT ARMED:
+# Manual-only README health publication, explicit integrate-main
+# maintenance and the object-only preflight (ADR-0013 sections 11 and 12).
 #
-# - the job runs only when dispatched from `main` with `publish: true` AND
-#   the repository variable README_HEALTH_PUBLISH is `enabled` (it is unset);
-# - permissions are read-only, and the script is invoked with
-#   `--activation disabled`, so even a gated run only plans and writes
-#   nothing.
+# PREPARED, NOT ACTIVE (C5E-4): the publish job holds the write permissions
+# it needs and invokes the script with `--activation enabled`, but it runs
+# ONLY when dispatched from `main` with `publish: true` AND the repository
+# variable README_HEALTH_PUBLISH is `enabled`. That variable is unset, and
+# the repository setting "Allow GitHub Actions to create and approve pull
+# requests" is off; both are separate maintainer actions (see
+# docs/readme-health-activation-runbook.md). Pause by deleting the variable.
 #
-# Arming it later needs separately approved changes, recorded in ADR-0013
-# section 11: `contents: write` and `pull-requests: write` on the job,
-# `--activation enabled`, the repository setting "Allow GitHub Actions to
-# create and approve pull requests", and the variable.
-#
-# There is no workflow_run trigger: routine publication is never automatic.
-# The job never consumes a dry-run report or any artifact; it recomputes and
-# revalidates the evidence itself through the API.
+# There is no workflow_run trigger: publication is never automatic. The job
+# never consumes a dry-run report or any artifact; it recomputes and
+# revalidates the evidence itself through the API. `contents: write` cannot
+# reach `main`, which the ruleset protects with no bypass actor.
 on:
   workflow_dispatch:
     inputs:
       mode:
-        description: 'publish (one evaluated run) or integrate-main (maintenance of the open refresh PR)'
+        description: 'publish (one evaluated run), integrate-main (maintenance of the open refresh PR) or preflight (unreferenced objects only)'
         required: true
         type: choice
         options:
           - publish
           - integrate-main
+          - preflight
       run_id:
         description: 'tests.yml run id, for publish only (validated before use)'
         required: false
@@ -61,9 +60,12 @@ jobs:
     if: ${{ github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && inputs.publish == true && vars.README_HEALTH_PUBLISH == 'enabled' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    # The only job in the repository with write permissions (ADR-0013
+    # section 12); gated off while the activation variable is unset.
     permissions:
       actions: read
-      contents: read
+      contents: write
+      pull-requests: write
     steps:
       # Trusted code only: the `main` commit this run was dispatched from. No
       # code from an evaluated run or from any artifact is checked out.
@@ -99,7 +101,7 @@ jobs:
       # token is mapped to the script's single documented credential variable
       # for this step only (CLAUDE.md, ADR-0013 section 11).
       - id: publish
-        name: Publish (disabled)
+        name: Publish
         timeout-minutes: 10
         env:
           README_HEALTH_PUBLISH_TOKEN: ${{ github.token }}
@@ -111,13 +113,18 @@ jobs:
           out="$RUNNER_TEMP/readme-health-publication"
           mkdir -p "$out"
           prepared_on=$(date -u +%Y-%m-%d)
-          if [ "$MODE" = publish ]; then
-            set -- --mode publish --run-id "$RUN_ID" --run-attempt "$RUN_ATTEMPT"
-          else
-            set -- --mode "$MODE"
-          fi
+          case "$MODE" in
+            publish)
+              set -- --mode publish --run-id "$RUN_ID" --run-attempt "$RUN_ATTEMPT" --prepared-on "$prepared_on" ;;
+            integrate-main)
+              set -- --mode integrate-main --prepared-on "$prepared_on" ;;
+            preflight)
+              set -- --mode preflight ;;
+            *)
+              echo "publication: unknown mode"; exit 2 ;;
+          esac
           node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON scripts/readme-health-publish.ts \
-            "$@" --prepared-on "$prepared_on" --activation disabled > "$out/result.json"
+            "$@" --activation enabled > "$out/result.json"
           echo "publication: result produced (see the summary for the outcome)"
 
       - name: Write publication summary
