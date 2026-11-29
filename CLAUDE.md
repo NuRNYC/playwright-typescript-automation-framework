@@ -69,6 +69,23 @@ job summary and artifact (docs/adr/0012-readme-test-automation-health.md).
     level stays read-only. Setting the variable, the repository setting and
     each live activation step need separate approval
     (`docs/readme-health-activation-runbook.md`).
+  - `scripts/orchestrate.ts` (ADR-0014, proposed; not yet implemented) is the
+    only module allowed to retrieve the OpenAI key, and only from the macOS
+    Keychain item with service `openai-api-playwright-qe-orchestrator` and
+    account `OPENAI_API_KEY`, via `/usr/bin/security`. It holds the value in
+    memory and passes it only to the OpenAI client; the value never goes into
+    an environment variable, a child process, a prompt, a log or an artifact.
+    It may also read exactly four variables, `HOME`, `PATH`, `TMPDIR` and
+    `USER`, only to locate its per-user state, check the approved tool paths
+    and build each child's environment (`PATH` only at start-up to check the
+    tools, and never passed to a child, which gets a constructed `PATH`
+    instead; `USER` for the Claude Code child only; `HOME` never for npm,
+    which gets a per-run home and configuration instead). It does not
+    forward the caller's environment wholesale: each direct child receives
+    only the variables ADR-0014 section 6 lists for that child, plus the
+    fixed constants listed there. Scripts that npm launches also receive the
+    variables npm itself adds, as section 6 describes. This grants no other
+    Keychain or environment access.
 
   A new exception needs an ADR or an amendment. Never print, log or store the
   token, and never accept it as an argument or from a file.
