@@ -44,13 +44,15 @@
   write permissions and `--activation enabled` behind the still-unset
   activation variable — an object-only preflight mode and the live
   activation runbook) was accepted by the maintainer through PR #63 on
-  2026-11-29, as preparation only. C5E-4 is not complete. Live validation
-  is **partially observed** (2026-11-29, section 12 live-validation record):
-  the object-only preflight, the first publication (PR #66), approved PR CI
-  and a repeat no-op passed; maintenance after `main` advances, newer
-  evidence, the protected merge and its no-op, and an explicit paused-gate
-  check after publication remain **pending**. Automatic publication is not
-  approved.
+  2026-11-29, as preparation only. The planned C5E-4 live checks **passed**
+  (2026-11-29, section 12 live-validation records): the object-only
+  preflight, the first publication (PR #66), approved PR CI, a repeat
+  no-op, integrate-main maintenance, newer evidence updating PR #66, the
+  protected merge and its no-op, and an explicit paused-gate check. Two
+  operations stopped after their first write and were completed by a
+  later controlled run. The documentation closeout is **pending
+  maintainer review**. Automatic publication is not approved and stays
+  disabled.
 - **Date:** 2026-11-28
 - **Scope:** How the README "Test Automation Health" snapshot defined by
   [ADR-0012](0012-readme-test-automation-health.md) may later be refreshed
@@ -1087,7 +1089,7 @@ write permission, the repository-setting change, the activation variable,
 unattributed-changes rule). The limitations above stand. No workflow holds
 a write permission.
 
-### 12. C5E-4: prepared manual activation (implemented, accepted — preparation only; live validation pending)
+### 12. C5E-4: prepared manual activation (implemented, accepted — preparation only; live checks passed, closeout pending review)
 
 C5E-4 prepares activation without performing it. After this change the
 publication job holds write permissions and invokes the executor with
@@ -1329,6 +1331,91 @@ publication. The variable is unset and the setting is off.
 > check after publication. Automatic publication remains **unapproved**.
 > The acceptance covers the recorded observations only; it does not accept
 > those pending checks or approve automatic publication.
+
+> **Live-validation completion record (2026-11-29; pending maintainer
+> review).** Observed facts for the checks the previous record left
+> pending, each from one controlled run. The activation variable was again
+> set only for each enabled dispatch, by the same bounded script, and
+> confirmed unset afterwards; the PR-creation setting stayed `false` and
+> `default_workflow_permissions` stayed `read`.
+>
+> - **Maintenance — merge written, body update stopped.** After PR #67
+>   advanced `main` to `eed5080c085e8b62c3e51a6cdcf8753f27eb0e34`, run
+>   46230803036 (`mode=integrate-main`) planned `merge-main` and
+>   `update-pr-body` and completed only `merge-main`, then stopped with
+>   `state-changed-before-write` (no reconciliation). The merge commit
+>   `5e02836bd3dc2e04a606a4297a4baa143c2c42f2` has parents
+>   `[8f89c5a…, eed5080…]`, the bot author, the GitHub committer,
+>   verification `valid` and the exact merge message. Its tree equals
+>   `main`'s except for `README.md`, whose bytes outside the markers equal
+>   `main`'s and whose section, pin and digest were unchanged. PR #66
+>   followed the branch to that head and was no longer behind `main`, but
+>   its body marker still named `8f89c5a…`. `main` was unchanged.
+> - **Maintenance recovery — body only.** Run 46268707443 (same mode)
+>   planned and completed only `update-pr-body` and returned `published`.
+>   No commit was created and the branch did not move. The body changed only
+>   in the marker's head, which now named `5e02836…`.
+> - **Newer evidence — commit written, body update stopped.** Run
+>   46268978203 (`mode=publish`, evidence run 46230212359, attempt 1, at
+>   `eed5080`) planned `commit-section` and `update-pr-body` and completed
+>   only `commit-section`, then stopped with `state-changed-before-write`
+>   (no reconciliation). The refresh commit
+>   `1b8b2f75ebb494c0f85972aeadaeab4446d07459` has the single parent
+>   `5e02836…`, the bot author, the GitHub committer, verification `valid`
+>   and the exact message without a final LF. It changes only the marked
+>   section of `README.md` (the source commit, run link and completion time),
+>   and its trailer pins 46230212359/1 with the unchanged metric digest
+>   `sha256:c5bdb556…`. PR #66 remained the only refresh PR; its body
+>   marker still named `5e02836…` and the previous source.
+> - **Newer-evidence recovery — body only.** Run 46269367539 (same inputs)
+>   planned and completed only `update-pr-body` and returned `published`.
+>   No commit was created and the branch, commit count and README did not
+>   change. The marker now named head `1b8b2f7…` and source
+>   46230212359/1 at `eed5080…`, with the unchanged digest.
+> - **Approved PR CI.** PR #66's run 46269017172 waited in
+>   `action_required` until the maintainer approved it. Attempt 2 passed
+>   `checks`, both shards and the required `test` on `1b8b2f7…`, all
+>   reported by integration 15368; `health` was skipped. PR #66 was then
+>   `CLEAN`, zero commits behind `main`, with no review requests and no
+>   unresolved threads.
+> - **Protected merge and no-op.** PR #66 was merged normally through
+>   protected `main` with `--match-head-commit 1b8b2f7…`, as merge commit
+>   `4f9f47aa61fdbd050e2822745862c2d19bc8839a`. Production run
+>   46270491744 passed, including `health`. Its automatic dry run
+>   46270891425 returned `no-op` / `documentation-only-no-substantive-change`
+>   with metrics `same` and no proposed section. The README snapshot stays
+>   pinned to run 46230212359, attempt 1, at `eed5080…`; it was not
+>   rewritten to the merge commit.
+> - **Paused gate.** With the variable unset, run 46272252771
+>   (`mode=preflight`, `publish: true`) was skipped: the `publish` job ran
+>   zero steps and uploaded no artifact.
+>
+> **The two partial operations.** In both, the first write succeeded and
+> `state-changed-before-write` then stopped the body update before it was
+> sent, so nothing was overwritten. The pull request's `updated_at` in each
+> case was later than the run's last check, so the observations are
+> consistent with GitHub propagating the new branch head to the pull
+> request with a delay. If so, the executor's revalidation would have seen
+> the PR still at the previous head, treated that as a concurrent change
+> and stopped, as designed. The cause was not otherwise confirmed. In each
+> case a subsequent controlled run found the marker's head in the validated
+> history (continuity) and repaired only the body. This does not mean that
+> every commit-plus-body operation will stop.
+>
+> **Proposed before C5E-5, not implemented or approved:** a bounded,
+> read-only poll for the pull request to report the new head before the
+> body update, which still fails closed with `state-changed-before-write`
+> when the bound expires.
+>
+> Destructive and human-edit scenarios (human commits, tampered sections,
+> forged markers, concurrent pushes, lost responses, section conflicts) were
+> **not** exercised live; they remain covered by the synthetic tests only.
+>
+> **Final state (2026-11-29):** `README_HEALTH_PUBLISH` is unset; settings
+> are `read` / `false`; no refresh PR is open; `automation/readme-test-health`
+> is preserved at `1b8b2f7…`; the README snapshot on `main` is pinned to run
+> 46230212359, attempt 1. Automatic publication remains **unapproved and
+> disabled**.
 
 ## Consequences
 

@@ -1,13 +1,14 @@
 # README health publication: live activation runbook
 
-Status: **partially executed** (ADR-0013 section 12, C5E-4; the
-preparation was accepted through PR #63 on 2026-11-29). Steps 1, 2 and 4–6
-were observed on 2026-11-29 (see "Observed results" below); steps 7, 8, 10
-and the explicit paused-gate check of step 11 are pending. Every step is a
-separate maintainer action, taken in order, after the activation PR is
-reviewed and merged. Stop at the first unexpected
-result: pause (step 0.3), keep the evidence, and report. Never retry a
-write, patch a step or work around a check.
+Status: **executed; closeout pending review** (ADR-0013 section 12, C5E-4;
+the preparation was accepted through PR #63 on 2026-11-29). The planned
+live checks, steps 1, 2, 4–8, 10 and the explicit paused-gate check of step
+11, passed on 2026-11-29 (see "Observed results" below); steps 7 and 8 each
+needed one body-only recovery run (step 9). Automatic publication is not
+approved and stays disabled. Every step is a separate maintainer action,
+taken in order, after the activation PR is reviewed and merged. Stop at the
+first unexpected result: pause (step 0.3), keep the evidence, and report.
+Never retry a write, patch a step or work around a check.
 
 Destructive and human-edit scenarios (human commits, tampered sections,
 forged markers, concurrent pushes, lost responses) are covered by the
@@ -181,6 +182,14 @@ If a run reports `write-outcome-unknown` or a partial `stopped` result:
 Expected: the planner's idempotent case, with no duplicate commit or PR.
 Never induce this live; the synthetic tests cover it.
 
+Observed on 2026-11-29 (not induced): steps 7 and 8 each stopped after
+their first write with `state-changed-before-write`, before the body
+update was sent. The observations are consistent with GitHub reporting the
+pull request's new head with a delay. Each was followed by one controlled
+dispatch of the same mode, which planned and completed only
+`update-pr-body`. This does not mean every commit-plus-body operation will
+stop.
+
 ## 10. Protected merge and docs-only no-op
 
 1. Approve the PR's CI, then merge it normally through protected `main`
@@ -219,10 +228,32 @@ that PR. This is an observation for PR #66, not a guarantee for later PRs.
 The PR-creation setting was enabled manually for step 4 only and restored
 to `false` afterwards. The activation variable is unset.
 
-Pending: step 7 (maintenance after `main` advances), step 8 (newer evidence
-updating PR #66), step 10 (protected merge and the following no-op), and an
-explicit paused-gate check after publication (step 11). Automatic
-publication is not approved.
+The remaining checks were observed later on 2026-11-29 and are pending
+maintainer review:
+
+| Step                       | Run                    | Observed                                                                                                                            |
+| -------------------------- | ---------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
+| 7. Maintenance             | 46230803036            | `stopped` / `state-changed-before-write` after `merge-main`: branch head `5e02836bd3dc2e04a606a4297a4baa143c2c42f2`, body unchanged |
+| 9. Maintenance recovery    | 46268707443            | `published`, `update-pr-body` only; no commit, branch unmoved, marker names `5e02836…`                                              |
+| 8. Newer evidence          | 46268978203            | `stopped` / `state-changed-before-write` after `commit-section`: head `1b8b2f75ebb494c0f85972aeadaeab4446d07459`, body unchanged    |
+| 9. Newer-evidence recovery | 46269367539            | `published`, `update-pr-body` only; no commit, marker names `1b8b2f7…` and source 46230212359/1                                     |
+| 6. PR CI (final head)      | 46269017172, attempt 2 | approved by the maintainer; `checks`, both shards and `test` passed from integration 15368; PR `CLEAN`, 0 behind                    |
+| 10. Protected merge        | —                      | PR #66 merged as `4f9f47aa61fdbd050e2822745862c2d19bc8839a` with `--match-head-commit`                                              |
+| 10. Production CI          | 46270491744            | passed, including `health`                                                                                                          |
+| 10. Automatic dry run      | 46270891425            | `no-op` / `documentation-only-no-substantive-change`, metrics `same`, no proposed section                                           |
+| 11. Paused gate            | 46272252771            | variable unset: `publish` job skipped, zero steps, no artifact                                                                      |
+
+After the merge the README snapshot stays pinned to run 46230212359,
+attempt 1, at `eed5080c085e8b62c3e51a6cdcf8753f27eb0e34`; it was not
+rewritten to the merge commit. The maintenance and newer-evidence operations
+needed one body-only recovery (see step 9). A bounded, read-only poll for
+the pull request to report its new head before the body update is
+proposed before C5E-5; it is not implemented or approved.
+
+Final state: the activation variable is unset, settings are `read` /
+`false`, no refresh PR is open, and `automation/readme-test-health` is
+preserved at `1b8b2f7…`. Automatic publication is not approved and stays
+disabled.
 
 ## Checks that need extra production runs or repository changes
 
@@ -236,4 +267,5 @@ publication is not approved.
 | 10       | A real merge                                                  |
 
 A newer attempt of the same run (same SHA) would need a job re-run, which is
-not planned. Nothing in this runbook has been executed.
+not planned. The planned steps were executed on 2026-11-29 as recorded
+above; destructive and human-edit scenarios were not exercised live.
