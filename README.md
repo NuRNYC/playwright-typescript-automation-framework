@@ -15,9 +15,9 @@ A **public, independently authored demonstration framework** showcasing maintain
 
 | Source       | Value                                                                                                                                                 |
 | ------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Commit       | `06df7d08130b21448602e9b1f5cf86bc6a91a7b1`                                                                                                            |
-| CI run       | [46218036022, attempt 1](https://github.com/NuRNYC/playwright-typescript-automation-framework/actions/runs/46218036022/attempts/1) (`push` to `main`) |
-| Completed    | 2026-11-29T02:59:21Z                                                                                                                                  |
+| Commit       | `eed5080c085e8b62c3e51a6cdcf8753f27eb0e34`                                                                                                            |
+| CI run       | [46230212359, attempt 1](https://github.com/NuRNYC/playwright-typescript-automation-framework/actions/runs/46230212359/attempts/1) (`push` to `main`) |
+| Completed    | 2026-11-29T05:45:09Z                                                                                                                                  |
 | Gate verdict | `VERIFIED_PASS`, from the ADR-0010 local operator                                                                                                     |
 | Prepared     | 2026-11-29                                                                                                                                            |
 
