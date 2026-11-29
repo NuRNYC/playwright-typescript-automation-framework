@@ -1274,7 +1274,8 @@ publication. The variable is unset and the setting is off.
 > two-parent API commits, a passing preflight under the amended contract,
 > and every publication validation step of the runbook remain **pending**.
 
-> **Live-validation record (2026-11-29, pending review).** Observed facts,
+> **Live-validation record (2026-11-29; observations accepted by the
+> maintainer through PR #67 on 2026-11-29).** Observed facts,
 > each from one controlled run. The activation variable was set only for
 > each dispatch, by a script that deletes it when the job starts or after
 > 120 seconds and on any error or interruption; each time it was confirmed
@@ -1326,6 +1327,8 @@ publication. The variable is unset and the setting is off.
 > after `main` advances, newer evidence updating the existing PR, the
 > protected merge and the following no-op, and an explicit paused-gate
 > check after publication. Automatic publication remains **unapproved**.
+> The acceptance covers the recorded observations only; it does not accept
+> those pending checks or approve automatic publication.
 
 ## Consequences
 

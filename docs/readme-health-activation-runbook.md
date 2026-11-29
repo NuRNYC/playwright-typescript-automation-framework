@@ -201,6 +201,9 @@ Expected: the `publish` job is skipped.
 
 ## Observed results (2026-11-29)
 
+These observations were accepted by the maintainer through PR #67 on
+2026-11-29. The pending steps below are not accepted.
+
 | Step                | Run                    | Observed                                                                                                     |
 | ------------------- | ---------------------- | ------------------------------------------------------------------------------------------------------------ |
 | 1. Disabled gate    | 46213036084            | `publish` job skipped                                                                                        |
