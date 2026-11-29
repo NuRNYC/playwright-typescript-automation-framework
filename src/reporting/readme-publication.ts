@@ -76,10 +76,22 @@ export const AUTOMATION_BRANCH = 'automation/readme-test-health';
 export const BASE_BRANCH = 'main';
 export const README_PATH = 'README.md';
 
-/** Expected identity of automation-authored commits (consistency only). */
+/**
+ * Expected AUTHOR of automation commits (consistency only). The committer is
+ * `AUTOMATION_COMMITTER`: GitHub records itself as committer when it signs a
+ * commit created through the API without author or committer fields
+ * (ADR-0013 section 12, commit-contract amendment; observed in preflight run
+ * 46216172504).
+ */
 export const AUTOMATION_IDENTITY = Object.freeze({
   name: 'github-actions[bot]',
   email: '41898282+github-actions[bot]@users.noreply.github.com',
+});
+
+/** Expected COMMITTER of automation commits (consistency only). */
+export const AUTOMATION_COMMITTER = Object.freeze({
+  name: 'GitHub',
+  email: 'noreply@github.com',
 });
 
 export const PR_TITLE = 'docs: refresh README test automation health snapshot';
@@ -322,8 +334,8 @@ function isAutomationIdentity(commit: BranchCommit): boolean {
   return (
     commit.authorName === AUTOMATION_IDENTITY.name &&
     commit.authorEmail === AUTOMATION_IDENTITY.email &&
-    commit.committerName === AUTOMATION_IDENTITY.name &&
-    commit.committerEmail === AUTOMATION_IDENTITY.email
+    commit.committerName === AUTOMATION_COMMITTER.name &&
+    commit.committerEmail === AUTOMATION_COMMITTER.email
   );
 }
 
@@ -403,12 +415,17 @@ function sameSource(a: PublicationSource, b: PublicationSource): boolean {
   );
 }
 
+/**
+ * Commit messages carry no trailing LF: GitHub records API-created messages
+ * without it, and they are compared exactly (ADR-0013 section 12). Trailer
+ * parsing ignores a final newline, so earlier history parses the same.
+ */
 export function commitMessage(source: PublicationSource): string {
-  return `${PR_TITLE}\n\nRegenerated from the verified evidence of run ${String(source.runId)}, attempt ${String(source.runAttempt)}.\n\n${sourceTrailer(source)}\n`;
+  return `${PR_TITLE}\n\nRegenerated from the verified evidence of run ${String(source.runId)}, attempt ${String(source.runAttempt)}.\n\n${sourceTrailer(source)}`;
 }
 
 export function mergeMessage(mainSha: string): string {
-  return `Merge main into ${AUTOMATION_BRANCH}\n\n${mergeTrailer(mainSha)}\n`;
+  return `Merge main into ${AUTOMATION_BRANCH}\n\n${mergeTrailer(mainSha)}`;
 }
 
 /* ------------------------------------------------------------------ *

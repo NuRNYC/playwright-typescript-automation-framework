@@ -7,6 +7,7 @@ import assert from 'node:assert/strict';
 
 import {
   AUTOMATION_BRANCH,
+  AUTOMATION_COMMITTER,
   AUTOMATION_IDENTITY,
   PLAN_REASONS,
   commitMessage,
@@ -79,8 +80,8 @@ function refreshCommit(s: PublicationSource, parent: string, commitSha: string):
     parents: [parent],
     authorName: AUTOMATION_IDENTITY.name,
     authorEmail: AUTOMATION_IDENTITY.email,
-    committerName: AUTOMATION_IDENTITY.name,
-    committerEmail: AUTOMATION_IDENTITY.email,
+    committerName: AUTOMATION_COMMITTER.name,
+    committerEmail: AUTOMATION_COMMITTER.email,
     message: commitMessage(s),
     files: ['README.md'],
     secondParentOnMain: null,
@@ -506,7 +507,7 @@ test('plans only ever contain append-only step kinds and declared reasons', () =
 
 test('trailers and markers are parsed strictly; duplicates are rejected', () => {
   assert.deepEqual(parseSourceTrailer(commitMessage(OLD)), OLD);
-  assert.equal(parseSourceTrailer(`${commitMessage(OLD)}${commitMessage(source())}`), undefined);
+  assert.equal(parseSourceTrailer(`${commitMessage(OLD)}\n${commitMessage(source())}`), undefined);
   assert.deepEqual(parsePrMarker(prMarker(OLD, BRANCH)), { source: OLD, head: BRANCH });
   assert.equal(parsePrMarker(`${prMarker(OLD, BRANCH)}\n${prMarker(OLD, BRANCH2)}`), undefined);
   assert.equal(parsePrMarker('no marker'), undefined);
@@ -637,4 +638,57 @@ test('missing or broken continuity, or intervening human edits, stop', () => {
     }),
   );
   assert.deepEqual(edited.reasons, ['human-edit-detected']);
+});
+
+/* ------------------------------------------------------------------ *
+ * C5E-4 commit contract: bot author, GitHub committer, no final LF
+ * ------------------------------------------------------------------ */
+
+test('automation history requires the bot author and the GitHub committer exactly', () => {
+  const pulls = [pr({}, OLD)];
+  const accepted = planPublication(
+    input({ branch: branchState(), pulls, candidate: OLD, proposedSection: section(OLD) }),
+  );
+  assert.deepEqual([accepted.action, accepted.reasons], ['no-op', ['already-published']]);
+  const variants: [string, Partial<BranchCommit>][] = [
+    [
+      'former bot committer',
+      { committerName: AUTOMATION_IDENTITY.name, committerEmail: AUTOMATION_IDENTITY.email },
+    ],
+    ['committer name', { committerName: 'github' }],
+    ['committer email', { committerEmail: 'web-flow@github.com' }],
+    ['author name', { authorName: 'GitHub' }],
+    ['author email', { authorEmail: 'noreply@github.com' }],
+    [
+      'author swapped with committer',
+      {
+        authorName: AUTOMATION_COMMITTER.name,
+        authorEmail: AUTOMATION_COMMITTER.email,
+        committerName: AUTOMATION_IDENTITY.name,
+        committerEmail: AUTOMATION_IDENTITY.email,
+      },
+    ],
+  ];
+  for (const [name, change] of variants) {
+    const branch = branchState({ commits: [{ ...refreshCommit(OLD, BASE, BRANCH), ...change }] });
+    const plan = planPublication(
+      input({ branch, pulls, candidate: OLD, proposedSection: section(OLD) }),
+    );
+    assert.deepEqual([plan.action, plan.reasons], ['stop', ['human-edit-detected']], name);
+  }
+});
+
+test('generated messages carry no final LF; trailers still parse with or without one', () => {
+  for (const message of [commitMessage(OLD), mergeMessage(MAIN)]) {
+    assert.ok(!message.endsWith('\n'), message);
+    assert.ok(!/\s$/.test(message));
+  }
+  assert.deepEqual(parseSourceTrailer(commitMessage(OLD)), OLD);
+  assert.deepEqual(
+    parseSourceTrailer(`${commitMessage(OLD)}\n`),
+    OLD,
+    'earlier history with a final LF',
+  );
+  // An altered trailer never parses; exact message equality is checked at creation.
+  assert.equal(parseSourceTrailer(commitMessage(OLD).replace('run=100', 'run= 100')), undefined);
 });

@@ -101,6 +101,7 @@ import {
 } from './health-evidence.ts';
 import {
   AUTOMATION_BRANCH,
+  AUTOMATION_COMMITTER,
   AUTOMATION_IDENTITY,
   BASE_BRANCH,
   README_PATH,
@@ -1022,8 +1023,8 @@ function createdAsExpected(
     c.message === message &&
     c.authorName === AUTOMATION_IDENTITY.name &&
     c.authorEmail === AUTOMATION_IDENTITY.email &&
-    c.committerName === AUTOMATION_IDENTITY.name &&
-    c.committerEmail === AUTOMATION_IDENTITY.email &&
+    c.committerName === AUTOMATION_COMMITTER.name &&
+    c.committerEmail === AUTOMATION_COMMITTER.email &&
     c.verified
   );
 }
@@ -1120,7 +1121,7 @@ export interface PreflightRequest {
 }
 
 export function preflightMessage(kind: 'single' | 'merge', mainSha: string): string {
-  return `README health preflight: unreferenced ${kind === 'single' ? 'single-parent' : 'two-parent'} object\n\nReadme-Health-Preflight: kind=${kind} main=${mainSha}\n`;
+  return `README health preflight: unreferenced ${kind === 'single' ? 'single-parent' : 'two-parent'} object\n\nReadme-Health-Preflight: kind=${kind} main=${mainSha}`;
 }
 
 /** Every ref and PR fact the preflight must leave untouched. */
@@ -1158,10 +1159,10 @@ function commitProblems(
   }
   if (c.authorName !== AUTOMATION_IDENTITY.name) problems.push('preflight-author-name-mismatch');
   if (c.authorEmail !== AUTOMATION_IDENTITY.email) problems.push('preflight-author-email-mismatch');
-  if (c.committerName !== AUTOMATION_IDENTITY.name) {
+  if (c.committerName !== AUTOMATION_COMMITTER.name) {
     problems.push('preflight-committer-name-mismatch');
   }
-  if (c.committerEmail !== AUTOMATION_IDENTITY.email) {
+  if (c.committerEmail !== AUTOMATION_COMMITTER.email) {
     problems.push('preflight-committer-email-mismatch');
   }
   if (!c.verified) problems.push('preflight-signature-unverified');

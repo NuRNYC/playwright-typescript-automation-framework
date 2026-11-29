@@ -1223,6 +1223,53 @@ publication. The variable is unset and the setting is off.
 > validation remains incomplete, the preflight is to be repeated, and no
 > change to the expected identity or message contract is approved.
 
+> **Commit-contract amendment (2026-11-29, C5E-4; accepted by the maintainer
+> through PR #65 on 2026-11-29).**
+> Diagnostic preflight run 46216172504 (on `main` at `ac3be00`) failed with
+> `preflight-message-trailing-newline-mismatch`,
+> `preflight-committer-name-mismatch` and
+> `preflight-committer-email-mismatch`. Read-only inspection of the
+> unreferenced single-parent commit
+> `8d47da3586f8fa0ca3467259990db8c622c8ad3d` showed: author
+> `github-actions[bot]` /
+> `41898282+github-actions[bot]@users.noreply.github.com` (as expected);
+> committer `GitHub` / `noreply@github.com`; verification `verified: true`,
+> reason `valid`; tree equal to `main`'s; parents `[ac3be00…]`; and a
+> message equal to the expected one except that the expected single
+> trailing LF was not recorded (0 trailing LF recorded, 1 expected).
+>
+> The maintainer approved this contract for every automation commit:
+>
+> - author exactly `github-actions[bot]` /
+>   `41898282+github-actions[bot]@users.noreply.github.com`;
+> - committer exactly `GitHub` / `noreply@github.com`;
+> - verification `verified: true` **and** reason `valid` (any other reason,
+>   or unverified, is refused);
+> - refresh, maintenance-merge and preflight messages are generated
+>   **without** a trailing LF and compared exactly with what the API
+>   returns; no spaces are trimmed, internal whitespace is not normalized,
+>   and arbitrary trailing newlines are not accepted.
+>
+> It applies to newly created refresh and maintenance commits, to the
+> preflight, and to existing automation-branch history and continuity
+> (the planner's classification). These remain consistency indicators, not
+> proof of exclusive ownership. Trailer and marker formats are unchanged;
+> trailer parsing stays line-exact and already ignores a final newline, so
+> it accepts history with or without one. Two-parent API commit behaviour
+> is **not yet observed live**: the preflight failed fast before creating a
+> two-parent commit.
+>
+> During that run the activation variable was removed late: the job
+> started at 02:31:15Z, three seconds after the dispatch, but the operator's
+> polling used a mistyped run id, so the variable was deleted only after a
+> timeout of about three minutes (about 02:34Z) and then confirmed unset.
+> No other publication run occurred in that interval; the workflow's run
+> history shows only runs 46213036084, 46213793701 and 46216172504.
+>
+> The acceptance covers this commit contract only. Live verification of
+> two-parent API commits, a passing preflight under the amended contract,
+> and every publication validation step of the runbook remain **pending**.
+
 ## Consequences
 
 - A README refresh can be proposed without anyone downloading evidence by

@@ -36,6 +36,7 @@ import type {
 } from './readme-publication-transport.ts';
 import {
   AUTOMATION_BRANCH,
+  AUTOMATION_COMMITTER,
   AUTOMATION_IDENTITY,
   PLAN_REASONS,
   commitMessage,
@@ -57,6 +58,12 @@ import type { Retrieved } from './verdict.ts';
 const REPO = 'example-owner/example-repo';
 const HUMAN = { name: 'Example Maintainer', email: 'maintainer@example.invalid' };
 const BOT = { name: AUTOMATION_IDENTITY.name, email: AUTOMATION_IDENTITY.email };
+/** GitHub records itself as committer of the commits it signs for the bot (ADR-0013 s12). */
+const GITHUB = { name: AUTOMATION_COMMITTER.name, email: AUTOMATION_COMMITTER.email };
+/** The committer GitHub records for a commit authored as `author`. */
+function committerFor(author: Person): Person {
+  return author.name === BOT.name && author.email === BOT.email ? GITHUB : author;
+}
 const BADGES =
   '[![Playwright UI Tests](https://example.invalid/badge.svg?branch=main&event=push)](https://example.invalid)\n[![TypeScript](https://img.shields.io/badge/TypeScript-3178C6)](https://www.typescriptlang.org/)\n';
 
@@ -179,7 +186,7 @@ class FakeGitHub {
     author: Person,
     message: string,
     verified: boolean,
-    committer: Person = author,
+    committer: Person = committerFor(author),
   ): string {
     this.counter += 1;
     const sha = sha1(`commit:${String(this.counter)}:${tree}:${parents.join(',')}:${message}`);
@@ -377,7 +384,7 @@ class FakeGitHub {
             this.commitIdentity,
             this.recordMessage(message),
             this.signsCommits,
-            this.commitCommitter ?? this.commitIdentity,
+            this.commitCommitter ?? committerFor(this.commitIdentity),
           );
           return { status: 'ok', value: { ...this.listed(sha), tree } };
         }),
@@ -389,7 +396,7 @@ class FakeGitHub {
             this.commitIdentity,
             this.recordMessage(message),
             this.signsCommits,
-            this.commitCommitter ?? this.commitIdentity,
+            this.commitCommitter ?? committerFor(this.commitIdentity),
           );
           return { status: 'ok', value: { ...this.listed(sha), tree } };
         }),
@@ -1638,38 +1645,64 @@ test('preflight reports each attribution, message and signing difference without
       ],
     ],
     [
-      'author email only',
-      (gh) => (gh.commitIdentity = { ...BOT, email: 'other@example.invalid' }),
-      ['preflight-author-email-mismatch', 'preflight-committer-email-mismatch'],
+      'author name only',
+      (gh) => {
+        gh.commitIdentity = { ...BOT, name: 'github-actions' };
+        gh.commitCommitter = GITHUB;
+      },
+      ['preflight-author-name-mismatch'],
     ],
     [
-      'GitHub as committer',
-      (gh) => (gh.commitCommitter = { name: 'GitHub', email: 'noreply@github.com' }),
+      'author email only',
+      (gh) => {
+        gh.commitIdentity = { ...BOT, email: 'other@example.invalid' };
+        gh.commitCommitter = GITHUB;
+      },
+      ['preflight-author-email-mismatch'],
+    ],
+    [
+      'former bot committer',
+      (gh) => (gh.commitCommitter = BOT),
       ['preflight-committer-name-mismatch', 'preflight-committer-email-mismatch'],
     ],
     [
       'committer name only',
-      (gh) => (gh.commitCommitter = { ...BOT, name: 'GitHub' }),
+      (gh) => (gh.commitCommitter = { ...GITHUB, name: 'github' }),
       ['preflight-committer-name-mismatch'],
     ],
     [
-      'trailing newline stripped',
-      (gh) => (gh.recordMessage = (m) => m.replace(/\n+$/, '')),
-      ['preflight-message-trailing-newline-mismatch'],
+      'committer email only',
+      (gh) => (gh.commitCommitter = { ...GITHUB, email: 'web-flow@github.com' }),
+      ['preflight-committer-email-mismatch'],
     ],
     [
-      'trailing newline added',
+      'a trailing LF recorded',
       (gh) => (gh.recordMessage = (m) => `${m}\n`),
       ['preflight-message-trailing-newline-mismatch'],
     ],
     [
-      'other whitespace is not ignored',
+      'two trailing LFs recorded',
+      (gh) => (gh.recordMessage = (m) => `${m}\n\n`),
+      ['preflight-message-trailing-newline-mismatch'],
+    ],
+    [
+      'a trailing space is not ignored',
       (gh) => (gh.recordMessage = (m) => `${m} `),
       ['preflight-message-mismatch'],
     ],
     [
       'leading whitespace is not ignored',
       (gh) => (gh.recordMessage = (m) => ` ${m}`),
+      ['preflight-message-mismatch'],
+    ],
+    [
+      'internal whitespace is not normalized',
+      (gh) => (gh.recordMessage = (m) => m.replace('\n\n', '\n \n')),
+      ['preflight-message-mismatch'],
+    ],
+    [
+      'an altered trailer',
+      (gh) => (gh.recordMessage = (m) => m.replace('kind=single', 'kind=merge')),
       ['preflight-message-mismatch'],
     ],
     ['signature', (gh) => (gh.signsCommits = false), ['preflight-signature-unverified']],
@@ -1831,5 +1864,99 @@ test('an invalid single-parent commit fails fast: no two-parent commit and no fu
       ['createTree', 'createCommit'],
       'no write after the invalid commit',
     );
+  }
+});
+
+/* ------------------------------------------------------------------ *
+ * C5E-4 commit contract under real publication and maintenance
+ * ------------------------------------------------------------------ */
+
+test('created commits must be authored by the bot and committed by GitHub, verified', async () => {
+  const { gh, m1 } = world();
+  const r = await run(gh, source(200, m1));
+  assert.equal(r.outcome, 'published');
+  assert.ok(gh.branch);
+  const head = gh.commits.get(gh.branch);
+  assert.deepEqual([head?.author, head?.committer], [BOT, GITHUB]);
+  assert.equal(head?.message, commitMessage(source(200, m1)), 'exact message, no final LF');
+});
+
+test('a created commit that breaks the contract is never referenced', async () => {
+  const cases: [string, (gh: FakeGitHub) => void][] = [
+    ['former bot committer', (gh) => (gh.commitCommitter = BOT)],
+    ['committer email', (gh) => (gh.commitCommitter = { ...GITHUB, email: 'web-flow@github.com' })],
+    ['author email', (gh) => (gh.commitIdentity = { ...BOT, email: 'noreply@github.com' })],
+    ['a final LF recorded', (gh) => (gh.recordMessage = (m) => `${m}\n`)],
+    ['a trailing space recorded', (gh) => (gh.recordMessage = (m) => `${m} `)],
+    ['whitespace normalized', (gh) => (gh.recordMessage = (m) => m.replace('\n\n', '\n'))],
+    ['an altered trailer', (gh) => (gh.recordMessage = (m) => m.replace('attempt=1', 'attempt=2'))],
+    ['unverified', (gh) => (gh.signsCommits = false)],
+  ];
+  for (const [name, tweak] of cases) {
+    const { gh, m1 } = world();
+    tweak(gh);
+    const r = await run(gh, source(200, m1));
+    assert.deepEqual([r.outcome, r.reasons], ['stopped', ['created-object-unexpected']], name);
+    assert.equal(gh.branch, gh.main, `${name}: the branch is not moved`);
+  }
+});
+
+test('existing history with the former bot committer is a human edit', async () => {
+  const { gh, m1, m2 } = world();
+  await run(gh, source(200, m1));
+  const text = branchReadme(gh);
+  const head = gh.branch;
+  assert.ok(head);
+  const forged = gh.storeCommit(
+    [head],
+    gh.commits.get(head)?.tree ?? '',
+    BOT,
+    commitMessage(source(200, m1)),
+    true,
+    BOT,
+  );
+  gh.moveBranch(forged);
+  Object.assign(openPull(gh), { body: publicationBody(source(200, m1), forged) });
+  assert.equal(branchReadme(gh), text);
+  const r = await run(gh, source(201, m2));
+  assert.deepEqual(r.reasons, ['human-edit-detected']);
+});
+
+test('maintenance merges follow the contract and are accepted, including after lost responses', async () => {
+  const { gh, m2, ready } = behind();
+  await ready;
+  gh.faults.set('updatePullBody', 'lost-not-applied');
+  const first = await maintain(gh);
+  assert.deepEqual(first.reconciliation, { step: 'update-pr-body', observed: 'not-applied' });
+  assert.ok(gh.branch);
+  const merge = gh.commits.get(gh.branch);
+  assert.deepEqual([merge?.author, merge?.committer, merge?.verified], [BOT, GITHUB, true]);
+  assert.equal(merge?.message, mergeMessage(merge?.parents[1] ?? ''), 'exact, no final LF');
+  const repair = await maintain(gh);
+  assert.deepEqual(repair.completedSteps, ['update-pr-body']);
+  const next = await run(gh, source(201, m2));
+  assert.equal(next.outcome, 'published', JSON.stringify(next));
+});
+
+test('a maintenance merge recorded with the former bot committer is never referenced', async () => {
+  const { gh, ready } = behind();
+  await ready;
+  const head = gh.branch;
+  gh.commitCommitter = BOT;
+  const r = await maintain(gh);
+  assert.deepEqual(r.reasons, ['created-object-unexpected']);
+  assert.equal(gh.branch, head);
+});
+
+test('the preflight passes under the approved contract', async () => {
+  const { gh } = world();
+  const r = await preflight(gh);
+  assert.equal(r.outcome, 'passed');
+  const created = [...gh.commits.values()].filter((c) =>
+    c.message.includes('Readme-Health-Preflight'),
+  );
+  for (const c of created) {
+    assert.deepEqual([c.author, c.committer], [BOT, GITHUB]);
+    assert.ok(!c.message.endsWith('\n'));
   }
 });
