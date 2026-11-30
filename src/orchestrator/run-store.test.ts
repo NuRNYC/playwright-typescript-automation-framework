@@ -423,7 +423,8 @@ test('operations happen in the documented order', (t) => {
   ]);
   log.length = 0;
   value(releaseTaskLock(lock));
-  assert.deepEqual(log, ['unlink .lock']);
+  // The held lock descriptor is closed only after the lock file is removed.
+  assert.deepEqual(log, ['unlink .lock', 'close .lock']);
   // A new lock on a fresh store creates and syncs the layout directories.
   const fresh = tempRoot(t);
   const second = recorder();
@@ -445,7 +446,7 @@ test('operations happen in the documented order', (t) => {
     'close runs',
     'openNew .lock',
     'fchmod .lock',
-    'close .lock',
+    // The lock descriptor stays open for the life of the lock.
   ]);
 });
 
@@ -1020,5 +1021,185 @@ test('regression: losing the lock during the verified read stops before any writ
       assert.equal(code(releaseTaskLock(lock)), 'lock_lost');
       assert.equal(existsSync(lockPath), true);
     }
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Review 0052: the held lock descriptor
+// ---------------------------------------------------------------------------
+
+test('regression: a replacement is refused even when its path reports the original identity', (t) => {
+  // Simulates inode reuse on any platform: after the swap, `lstat` of the
+  // lock path reports the original identity. The held descriptor still
+  // shows the original file, now with no links, so the lock is lost.
+  for (const operation of ['create', 'append', 'decision', 'release'] as const) {
+    const root = twoEventRun(t);
+    const lockPath = join(root, 'runs', TASK, '.lock');
+    const spoof: { identity?: string } = {};
+    const reusing = wrap(nodeRunStoreFs, (name, args, call) => {
+      const result = call();
+      if (
+        spoof.identity !== undefined &&
+        name === 'lstat' &&
+        args[0] === lockPath &&
+        result !== undefined
+      ) {
+        return { ...(result as object), identity: spoof.identity };
+      }
+      return result;
+    });
+    const lock = lockFor(openStore(root, reusing));
+    const original = nodeRunStoreFs.lstat(lockPath);
+    assert.ok(original !== undefined);
+    unlinkSync(lockPath);
+    writeFileSync(lockPath, 'replacement', { mode: 0o600 });
+    spoof.identity = original.identity;
+    // The path alone now looks exactly like the issued lock.
+    assert.equal(reusing.lstat(lockPath)?.identity, original.identity);
+    const before = snapshot(root);
+    const result =
+      operation === 'create'
+        ? createRun(lock, { ...GENESIS, runId: OTHER_RUN_ID }, AT[0])
+        : operation === 'append'
+          ? appendEvent(lock, RUN_ID, { type: 'plan_approved', binding: BINDING }, AT[2])
+          : operation === 'decision'
+            ? readRunForDecision(lock, RUN_ID)
+            : releaseTaskLock(lock);
+    assert.equal(code(result), 'lock_lost', operation);
+    assert.deepEqual(snapshot(root), before);
+    assert.equal(existsSync(runDir(root, TASK, OTHER_RUN_ID)), false);
+    assert.equal(readFileSync(lockPath, 'utf8'), 'replacement');
+    assert.equal(code(releaseTaskLock(lock)), 'lock_lost');
+  }
+});
+
+/** Tracks every descriptor, flags double closes, and counts lock closes. */
+function fdTracker(base: RunStoreFs = nodeRunStoreFs): {
+  fs: RunStoreFs;
+  lockOpen: () => number;
+  lockCloses: () => number;
+  doubleCloses: () => number;
+} {
+  const open = new Set<number>();
+  const lockFds = new Set<number>();
+  let lockCloses = 0;
+  let doubleCloses = 0;
+  const fs = wrap(base, (name, args, call) => {
+    if (name === 'close') {
+      const fd = args[0] as number;
+      if (!open.delete(fd)) {
+        doubleCloses++;
+      }
+      if (lockFds.delete(fd)) {
+        lockCloses++;
+      }
+      return call();
+    }
+    const result = call();
+    if ((name === 'open' || name === 'openNew' || name === 'openAppend') && isOpened(result)) {
+      open.add(result.fd);
+      if (name === 'openNew' && fileName(args[0]) === '.lock') {
+        lockFds.add(result.fd);
+      }
+    }
+    if (name === 'openDirectory' && typeof result === 'number') {
+      open.add(result);
+    }
+    return result;
+  });
+  return {
+    fs,
+    lockOpen: () => lockFds.size,
+    lockCloses: () => lockCloses,
+    doubleCloses: () => doubleCloses,
+  };
+}
+
+test('the lock descriptor is held for the life of the lock and closed exactly once', (t) => {
+  // Release: open throughout the command, closed once by the release.
+  const root = tempRoot(t);
+  const tracked = fdTracker();
+  const lock = lockFor(openStore(root, tracked.fs));
+  createFixture(lock);
+  value(readRunForDecision(lock, RUN_ID));
+  assert.equal(tracked.lockOpen(), 1);
+  assert.equal(tracked.lockCloses(), 0);
+  value(releaseTaskLock(lock));
+  assert.equal(tracked.lockOpen(), 0);
+  assert.equal(tracked.lockCloses(), 1);
+  assert.equal(code(releaseTaskLock(lock)), 'lock_lost');
+  assert.equal(tracked.lockCloses(), 1);
+  assert.equal(tracked.doubleCloses(), 0);
+
+  // A refused release keeps the handle live and its descriptor open; a retry
+  // after the root is fixed closes it once.
+  const retry = tempRoot(t);
+  const retryTracked = fdTracker();
+  const retryLock = lockFor(openStore(retry, retryTracked.fs));
+  chmodSync(retry, 0o750);
+  assert.equal(code(releaseTaskLock(retryLock)), 'store_invalid');
+  assert.equal(retryTracked.lockOpen(), 1);
+  chmodSync(retry, 0o700);
+  value(releaseTaskLock(retryLock));
+  assert.equal(retryTracked.lockCloses(), 1);
+  assert.equal(retryTracked.doubleCloses(), 0);
+
+  // Detected loss: closed once at the first checkpoint, never again.
+  const lost = twoEventRun(t);
+  const lostTracked = fdTracker();
+  const lostLock = lockFor(openStore(lost, lostTracked.fs));
+  const lockPath = join(lost, 'runs', TASK, '.lock');
+  unlinkSync(lockPath);
+  writeFileSync(lockPath, 'replacement', { mode: 0o600 });
+  assert.equal(code(readRunForDecision(lostLock, RUN_ID)), 'lock_lost');
+  assert.equal(lostTracked.lockCloses(), 1);
+  assert.equal(code(appendEvent(lostLock, RUN_ID, { type: 'start_round' }, AT[2])), 'lock_lost');
+  assert.equal(code(createRun(lostLock, { ...GENESIS, runId: OTHER_RUN_ID }, AT[0])), 'lock_lost');
+  assert.equal(code(releaseTaskLock(lostLock)), 'lock_lost');
+  assert.equal(lostTracked.lockCloses(), 1);
+  assert.equal(lostTracked.lockOpen(), 0);
+  assert.equal(lostTracked.doubleCloses(), 0);
+  assert.equal(readFileSync(lockPath, 'utf8'), 'replacement');
+});
+
+test('an acquisition failure closes the new lock descriptor exactly once', (t) => {
+  const failures: [string, keyof RunStoreFs, (result: unknown) => unknown][] = [
+    // The new lock file's mode is not owner-only after fchmod.
+    ['loose mode', 'fstat', (result) => ({ ...(result as object), mode: 0o644 })],
+    [
+      'fchmod throws',
+      'fchmod',
+      () => {
+        throw new Error('injected');
+      },
+    ],
+    [
+      'fstat throws',
+      'fstat',
+      () => {
+        throw new Error('injected');
+      },
+    ],
+  ];
+  for (const [label, method, inject] of failures) {
+    const root = tempRoot(t);
+    let lockFd = -1;
+    const faulty = wrap(nodeRunStoreFs, (name, args, call) => {
+      if (name === method && args[0] === lockFd) {
+        return inject(call());
+      }
+      const result = call();
+      if (name === 'openNew' && fileName(args[0]) === '.lock' && isOpened(result)) {
+        lockFd = result.fd;
+      }
+      return result;
+    });
+    const tracked = fdTracker(faulty);
+    assert.equal(code(acquireTaskLock(openStore(root, tracked.fs), TASK)), 'write_failed', label);
+    assert.equal(tracked.lockCloses(), 1, label);
+    assert.equal(tracked.lockOpen(), 0, label);
+    assert.equal(tracked.doubleCloses(), 0, label);
+    // The lock file stays, so the task remains locked (fail closed).
+    assert.equal(code(acquireTaskLock(openStore(root), TASK)), 'task_locked', label);
   }
 });

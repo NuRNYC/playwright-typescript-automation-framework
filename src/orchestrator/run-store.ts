@@ -22,12 +22,19 @@
  * issued by `acquireTaskLock` for that task; its on-disk identity is
  * rechecked before every use and before release, and only the matching file
  * is removed. A lock left by a crashed holder is not recovered: the task
- * stays locked until a human removes it. The lock is checked by path: its
- * identity, kind, single link, owner and owner-only mode are compared with
- * the issued values before every use, after every decision read, before
- * the first append write and before release; a mismatch ends the handle
- * for good, and the file found is left in place. Between two checks a
- * process running as the operator could still swap the file; the lock only
+ * stays locked until a human removes it. The lock file's descriptor is
+ * held open for the life of the lock, so its inode cannot be freed and
+ * reused: a file put in its place always has a different identity, and a
+ * removed original shows no links. At every checkpoint (before every use,
+ * after every decision read, before the first append write and before
+ * release) both the held descriptor (`fstat`) and the path (`lstat`) must
+ * show the issued identity, a regular file, one link, the store's uid and
+ * no group or other bits. A mismatch ends the handle for good, closes the
+ * descriptor, and leaves the file found in place. The descriptor is closed
+ * exactly once: on an acquisition failure, on detected loss, or after a
+ * completed release; a crashed holder's descriptor is closed by the
+ * system, and its lock file stays. Between two checks a process running as
+ * the operator could still move the file away and back; the lock only
  * coordinates orchestrator commands. The lock file's directory entry
  * is not fsynced: losing it in a power failure frees a lock that no running
  * process can still hold. `readRunDiagnostic` reads without the lock, for
@@ -199,6 +206,8 @@ interface LockState {
   readonly taskId: string;
   readonly path: string;
   readonly identity: string;
+  /** The held lock descriptor; `undefined` once closed. */
+  fd: number | undefined;
   live: boolean;
 }
 
@@ -265,22 +274,27 @@ export function acquireTaskLock(store: RunStore, taskId: string): StoreResult<Ta
     if (!opened.ok) {
       return refuse('task_locked');
     }
+    // From here this call owns the descriptor: it is either handed to the
+    // lock, or closed exactly once below.
+    const { fd } = opened;
     let identity: string | undefined;
     try {
-      fs.fchmod(opened.fd, FILE_MODE);
-      const info = fs.fstat(opened.fd);
+      fs.fchmod(fd, FILE_MODE);
+      const info = fs.fstat(fd);
       identity =
         info.kind === 'file' && info.nlink === 1 && isOwnerOnly(info, uid)
           ? info.identity
           : undefined;
-    } finally {
-      fs.close(opened.fd);
+    } catch {
+      identity = undefined;
     }
     if (identity === undefined) {
+      closeQuietly(fs, fd);
+      // The lock file stays: the task remains locked (fail closed).
       return refuse('write_failed');
     }
     const handle: TaskLock = Object.freeze({ kind: 'task-lock', taskId });
-    LOCKS.set(handle, { store: st, taskId, path, identity, live: true });
+    LOCKS.set(handle, { store: st, taskId, path, identity, fd, live: true });
     return { ok: true, value: handle };
   } catch {
     return refuse('write_failed');
@@ -294,6 +308,8 @@ export function releaseTaskLock(lock: TaskLock): StoreResult<undefined> {
     return refuse('lock_lost');
   }
   try {
+    // A refusal here keeps the handle live and its descriptor open, so the
+    // release can be retried.
     if (!rootStillSafe(ls.store)) {
       return refuse('store_invalid');
     }
@@ -301,11 +317,11 @@ export function releaseTaskLock(lock: TaskLock): StoreResult<undefined> {
       return refuse('lock_lost');
     }
     ls.store.fs.unlink(ls.path);
-    ls.live = false;
-    return { ok: true, value: undefined };
   } catch {
     return refuse('write_failed');
   }
+  endLock(ls);
+  return { ok: true, value: undefined };
 }
 
 // ---------------------------------------------------------------------------
@@ -703,22 +719,58 @@ function ensureDirectory(fs: RunStoreFs, parent: string, path: string, uid: numb
 // ---------------------------------------------------------------------------
 
 /**
- * Whether the lock file is still the issued one: same identity, a regular
- * file, one link, owned by the store's uid with no group or other bits. A
- * mismatch ends the handle for good; the file found is left in place.
+ * Whether the lock is still the issued one: both the held descriptor
+ * (`fstat`) and the path (`lstat`) show the issued identity, a regular
+ * file, one link, the store's uid and no group or other bits. While the
+ * descriptor is held its inode cannot be reused, so a replacement shows a
+ * different identity and a removed original shows no links. A mismatch, or
+ * a failed check, ends the handle for good and closes the descriptor; the
+ * file found is left in place.
  */
 function confirmLock(ls: LockState): boolean {
-  const info = ls.store.fs.lstat(ls.path);
-  const held =
-    info !== undefined &&
+  if (!ls.live || ls.fd === undefined) {
+    return false;
+  }
+  let held: boolean;
+  try {
+    const onDisk = ls.store.fs.lstat(ls.path);
+    const open = ls.store.fs.fstat(ls.fd);
+    held = onDisk !== undefined && isIssuedLock(onDisk, ls) && isIssuedLock(open, ls);
+  } catch {
+    held = false;
+  }
+  if (!held) {
+    endLock(ls);
+  }
+  return held;
+}
+
+function isIssuedLock(info: FileInfo, ls: LockState): boolean {
+  return (
     info.kind === 'file' &&
     info.identity === ls.identity &&
     info.nlink === 1 &&
-    isOwnerOnly(info, ls.store.uid);
-  if (!held) {
-    ls.live = false;
+    isOwnerOnly(info, ls.store.uid)
+  );
+}
+
+/** Ends a lock for good and closes its descriptor exactly once. */
+function endLock(ls: LockState): void {
+  ls.live = false;
+  const { fd } = ls;
+  if (fd !== undefined) {
+    ls.fd = undefined;
+    closeQuietly(ls.store.fs, fd);
   }
-  return held;
+}
+
+/** Closes a descriptor once; a failed close leaves nothing to retry. */
+function closeQuietly(fs: RunStoreFs, fd: number): void {
+  try {
+    fs.close(fd);
+  } catch {
+    // The descriptor is released or unusable either way.
+  }
 }
 
 function rootStillSafe(st: StoreState): boolean {

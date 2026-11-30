@@ -419,19 +419,27 @@ any state ─(abort command)→ cancelled
     expected run id and the requested task id.
   - A per-task lock file, created exclusively and held for one command,
     is required to create a run, to append, and for any read that a
-    decision depends on. Its identity, single link, owner and owner-only
-    mode are checked at acquisition, before every use, again after a
+    decision depends on. The lock file's descriptor stays open for the
+    life of the lock, so its inode cannot be freed and reused: a file put
+    in its place always has a different identity, and a removed original
+    shows no links. At acquisition, before every use, again after a
     decision read and before the first append write, and before release
-    (after rechecking the store root). Any mismatch ends the lock for
-    good, and the file found is left in place; only the matching file is
-    removed. A lock left behind by a crash is not recovered
-    automatically. A separate diagnostic read for status works without
-    the lock and may see a write in progress.
+    (after rechecking the store root), both the open descriptor and the
+    path must show the issued identity, a regular file, one link and
+    owner-only permissions. Any mismatch ends the lock for good and closes
+    the descriptor, and the file found is left in place; only the
+    matching file is removed. The descriptor is closed exactly once: on a
+    failed acquisition, on detected loss, or after a completed release. A
+    refused release keeps the lock, so it can be retried. A lock left
+    behind by a crash is not recovered automatically. A separate
+    diagnostic read for status works without the lock and may see a write
+    in progress.
   - A new run is created from one snapshot of the supplied values, so the
     task check, the directory and the recorded genesis always agree.
-    Lock and path checks are made by path, so they assume no other
-    process replaces a directory on the path between a check and its
-    use.
+    Lock and path checks still use paths, so they assume no other process
+    replaces a directory on the path between a check and its use, and a
+    process running as the operator could move the lock file away and
+    back between two checks.
   - A run is created with an exclusive directory, so an existing run is
     never overwritten. An append first re-reads and verifies the record,
     then checks that the opened log is the same file at the verified
