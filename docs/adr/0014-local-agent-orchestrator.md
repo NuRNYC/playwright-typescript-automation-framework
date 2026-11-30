@@ -450,6 +450,27 @@ any state ─(abort command)→ cancelled
     tells the old record, the new record or an inconsistent one apart.
     Torn lines, anchors behind the log and stale temporary files are left
     as they are, never repaired.
+  - **Plan publication** _(clarification — proposed, 2026-11-30)_. Only
+    the store's plan publication records `plan_ready`; a generic append
+    refuses it and writes nothing. Under the lock, and only while a fresh
+    verified read still has the caller's anchor, the store validates the
+    plan with plan schema v1, keeps one private copy of its canonical
+    bytes (at most 64 KiB) and takes `plan_digest` from that copy. A first
+    publication needs `planning`. `plan.canonical.json` is created
+    exclusively, `0600`, in the verified run directory and read back; an
+    explicit retry may reuse an identical safe file while the run is still
+    in `planning`. The verified file and its directory are fsynced before
+    the event is appended with the ordinary log and state write, after the
+    lock and the original anchor are rechecked. A conflicting, incomplete
+    or unsafe file is refused and kept. A request for an already recorded
+    plan verifies the file and appends nothing; a recorded plan whose file
+    no longer matches is `run_record_inconsistent` (`plan_file_changed`).
+    After a failure, one fresh locked read classifies the outcome: the
+    original anchor with no file, with an identical unrecorded file, or
+    with another file; an inconsistent record; the expected next anchor
+    with a verified file (recorded, final sync unconfirmed); any other
+    anchor (moved); or, if the lock is lost while classifying, unknown.
+    Nothing is retried or repaired automatically.
   - These rules assume a local APFS volume on macOS, atomic same-directory
     rename and the documented open flags. Tests show the order of the
     operations; durability across power loss is not demonstrated. The
