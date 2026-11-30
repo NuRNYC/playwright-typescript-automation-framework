@@ -178,6 +178,44 @@ any state ─(abort command)→ cancelled
 - **Task input digest.** `task_input_digest` is the SHA-256 of a canonical
   JSON object holding every frontmatter field except `status`, and the text
   of every section with line endings normalized to LF.
+- **Plan schema v1** _(revision — proposed)_. A plan is a JSON object with
+  exactly these keys; unknown or missing keys are rejected at every level.
+
+  | Key                   | Rule                                                                                                 |
+  | --------------------- | ---------------------------------------------------------------------------------------------------- |
+  | `plan_schema_version` | the number `1`                                                                                       |
+  | `summary`             | text, at most 1,000 UTF-16 units                                                                     |
+  | `steps`               | 1–20 objects with exactly `title` (text, at most 200) and `detail` (text, at most 4,000); order kept |
+  | `intended_paths`      | 0–100 unique literal paths in the section 9 syntax, with no `*`; order kept                          |
+  | `behaviour_change`    | boolean; decides whether `npm test` runs (section 11)                                                |
+  | `acceptance_checks`   | 0–20 texts, each at most 1,000                                                                       |
+  | `open_questions`      | 0–10 texts, each at most 1,000; validated data only, with no approval behaviour yet                  |
+
+  **Prose** (`summary`, step `title` and `detail`, `acceptance_checks`,
+  `open_questions`) must contain a non-whitespace character and is neither
+  trimmed nor Unicode-normalized. It may contain LF but no other C0
+  control, no DEL or C1 control, no lone surrogate, and none of the
+  bidirectional controls U+061C, U+200E, U+200F, U+202A–U+202E and
+  U+2066–U+2069, because plan text is printed by `show-plan` and given to
+  the Claude Code child. **Paths** in `intended_paths` follow the section 9
+  syntax instead, whose control-character rule also rejects LF, plus the
+  bidirectional and lone-surrogate checks above; the non-whitespace rule
+  does not apply, and a valid path's spelling, spaces included, is kept.
+  The canonical plan is at most 64 KiB of UTF-8. Array counts and prose
+  lengths are checked before contents are read, and a path too long to fit
+  64 KiB is rejected before the section 9 checks.
+
+  Validation applies to an already-parsed value: accessor, hidden or
+  symbol-keyed properties, extra array properties, holes and non-plain
+  objects are rejected without invoking getters, and a deep-frozen copy is
+  built from the values read. `plan.canonical.json` is the RFC 8785 bytes
+  of that copy, and `plan_digest` is their SHA-256; nothing else (task, run
+  or time) is added. Problems carry a fixed code and a location made of
+  schema field names and array indices only. Parsing raw provider text
+  (including duplicate-key rejection), checking `intended_paths` against
+  the task's `allowed_paths` and protected paths, and any provider JSON
+  Schema are separate steps.
+
 - **Approval command** _(revision — proposed)_. Approval binds
   `{run_id, task_path, task_input_digest, plan_digest, base_commit}`, where
   `task_path` is the note's resolved real path recorded when the run was
