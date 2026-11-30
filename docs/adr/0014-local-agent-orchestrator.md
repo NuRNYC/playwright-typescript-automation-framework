@@ -230,6 +230,15 @@ any state ─(abort command)→ cancelled
   validation's. Parse problems carry a fixed code and, when they have a
   position, a UTF-16 offset into the decoded text; never input text.
 
+  **Plan scope** _(revision — proposed)_. Every `intended_paths` entry must
+  be authorized by the task under the section 9 rules: with an empty
+  `allowed_paths`, only an empty `intended_paths` is allowed; a protected
+  path needs `risk: high` and an `allowed_paths` entry without a wildcard
+  that equals it exactly; any other path must match an entry. Two entries
+  with the same section 9 case key are a collision. Problems are fixed
+  codes at `intended_paths[i]`, in index order. The check is lexical; what
+  a failing plan means for approval is decided separately.
+
 - **Approval command** _(revision — proposed)_. Approval binds
   `{run_id, task_path, task_input_digest, plan_digest, base_commit}`, where
   `task_path` is the note's resolved real path recorded when the run was
@@ -946,6 +955,32 @@ whole segment matches any number of segments. There are no braces,
 character classes, negation or extended globs. A wildcard never matches a
 segment that starts with `.` unless the pattern segment itself starts with
 `.`. Matching is exact and case-sensitive.
+
+**Matching and protection details** _(revision — proposed)_. A
+whole-segment `**` matches zero or more segments anywhere, so `src/**` also
+matches `src`; both wildcards follow the dot rule. Protection is decided
+case-insensitively, because the macOS filesystem treats case variants as
+one file. It uses one case key, the locale-independent `toUpperCase` then
+`toLowerCase` of the path, which is also used for case collisions. A
+protected directory (`.github`, `.claude`, `docs/adr`, `playwright/.auth`)
+covers itself and every descendant, dot-prefixed descendants included;
+protected files match the whole path; `.env*` applies at the repository
+root only. Authorizing a protected path still needs `risk: high` and a
+literal entry equal to the path exactly, compared case-sensitively. These
+checks are lexical; the change-time rules below still check the real names
+on disk.
+
+**Matching work limit** _(revision — proposed)_. One plan-scope check may
+spend at most 2,000,000 work units on authorization, shared across every
+intended path and every allowed entry it is checked against. A unit is a
+small, fixed amount of lexical work: one input character per validation
+and setup pass, one cell of the recursive match, one character compared,
+or one step of the within-segment wildcard match, retries and trailing
+stars included. Each unit is charged before its work is done, so the limit
+does not depend on machine speed. When the budget runs out, the check
+fails closed: it reports `match-too-complex` at the intended path being
+checked, after the problems already found for earlier paths, and checks
+nothing further. A plan that would otherwise pass is then refused.
 
 **Protected paths.** `.github/**`, `package.json`, `package-lock.json`,
 `CLAUDE.md`, `.claude/**`, `eslint.config.mjs`, `tsconfig.json`,
