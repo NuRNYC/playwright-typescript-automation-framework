@@ -485,6 +485,28 @@ any state ─(abort command)→ cancelled
     selects the offline approval store location only. Worktree placement,
     other worktrees of the repository and the `node_modules` ancestor check
     stay open (open question 13).
+  - **Offline inspection** _(clarification — proposed, 2026-11-30)_.
+    `orchestrate status --run-id <run_id>`,
+    `orchestrate status --task <note>` and
+    `orchestrate show-plan --run-id <run_id>` use the same
+    configuration, store root and overlap checks as `approve`, take no
+    lock and write nothing. Arguments are checked before any file access.
+    A run id is located by one listing of `runs/`, bounded like a task
+    enumeration (at most 64 entries), and one check per task for that run
+    directory; an unexpected or unsafe entry, a second match or a listing
+    that changes is refused. `status --task` reads the note as `validate`
+    does and enumerates that task's runs within the same entry and read
+    bounds as `approve`; an over-bound, unsafe, inconsistent or changing
+    snapshot is refused whole, with no partial rows. `status` prints fixed
+    lifecycle fields and validated identifiers only. `show-plan` requires
+    a recorded plan digest; it prints the plan only after the plan file's
+    exact bytes hash to that digest, are the canonical bytes of a valid
+    plan, and a second verified read shows the same anchor. Refusals print
+    no plan content. Each result is a diagnostic snapshot, not decision
+    evidence: a change observed during it is refused, not retried, and a
+    change made and undone between two observations, a consistent rewrite
+    of both record files, or a change after it returns is not seen. A
+    global run index and cross-task listings are deferred.
   - These rules assume a local APFS volume on macOS, atomic same-directory
     rename and the documented open flags. Tests show the order of the
     operations; durability across power loss is not demonstrated. The
