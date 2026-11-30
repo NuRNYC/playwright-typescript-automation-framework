@@ -211,10 +211,24 @@ any state ─(abort command)→ cancelled
   built from the values read. `plan.canonical.json` is the RFC 8785 bytes
   of that copy, and `plan_digest` is their SHA-256; nothing else (task, run
   or time) is added. Problems carry a fixed code and a location made of
-  schema field names and array indices only. Parsing raw provider text
-  (including duplicate-key rejection), checking `intended_paths` against
-  the task's `allowed_paths` and protected paths, and any provider JSON
-  Schema are separate steps.
+  schema field names and array indices only. Checking `intended_paths`
+  against the task's `allowed_paths` and protected paths, and any provider
+  JSON Schema, are separate steps.
+
+  **Raw plan JSON** _(revision — proposed)_. Provider text is accepted
+  only as strict RFC 8259 JSON with a single top-level value and no
+  extensions (no comments, trailing commas, single quotes or non-JSON
+  numbers). In every object, member names compared after escape decoding
+  must be unique; a repeated name, at any depth, is rejected before
+  validation, so no value is collapsed. Text is limited to 256 Ki UTF-16
+  units and bytes to 256 KiB, checked before scanning or decoding and
+  independent of the 64 KiB canonical limit; bytes must be well-formed
+  UTF-8, and a leading byte-order mark is rejected. Container depth,
+  counting a root object or array as 1, is at most 8. The parsed value
+  goes unchanged to the plan schema v1 validation above, which keeps every
+  content rule; the accepted canonical bytes and `plan_digest` are that
+  validation's. Parse problems carry a fixed code and, when they have a
+  position, a UTF-16 offset into the decoded text; never input text.
 
 - **Approval command** _(revision — proposed)_. Approval binds
   `{run_id, task_path, task_input_digest, plan_digest, base_commit}`, where
