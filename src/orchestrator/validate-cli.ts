@@ -96,20 +96,8 @@ export function runValidate(argv: readonly string[], deps: ValidateDeps): Valida
     return refused(pathProblem);
   }
 
-  // 2. HOME.
-  const home = deps.home;
-  if (home === undefined || !isCleanAbsolute(home)) {
-    return refused('home-invalid');
-  }
-
-  // 3. Configuration.
-  const stateDir = [home === '/' ? '' : home, ...CONFIG_RELATIVE_PATH.slice(0, -1)].join('/');
-  const configPath = `${stateDir}/${CONFIG_RELATIVE_PATH[CONFIG_RELATIVE_PATH.length - 1] ?? ''}`;
-  const configRead = readConfigFile(deps.fs, stateDir, configPath, deps.uid);
-  if (!configRead.ok) {
-    return refused(configRead.code);
-  }
-  const config = parseConfig(configRead.bytes);
+  // 2 and 3. HOME and the configuration.
+  const config = loadOperatorConfig(deps.fs, deps.home, deps.uid);
   if (!config.ok) {
     return refused(config.code);
   }
@@ -169,7 +157,7 @@ export function notePathProblem(raw: string): PathCode | undefined {
 }
 
 /** An absolute path with no empty, `.` or `..` component (the root alone is allowed). */
-function isCleanAbsolute(path: string): boolean {
+export function isCleanAbsolute(path: string): boolean {
   if (!path.startsWith('/') || path.includes('\0')) {
     return false;
   }
@@ -192,6 +180,44 @@ function joinCwd(cwd: string, relative: string): string | undefined {
 // ---------------------------------------------------------------------------
 // Configuration
 // ---------------------------------------------------------------------------
+
+export type LoadedConfig =
+  | {
+      readonly ok: true;
+      readonly value: OperatorConfig;
+      /** The per-user state directory holding the configuration file. */
+      readonly stateDir: string;
+    }
+  | {
+      readonly ok: false;
+      readonly code: 'home-invalid' | ConfigReadCode | 'config-invalid-json' | 'config-invalid';
+    };
+
+/**
+ * Steps 2 and 3 of `runValidate`, shared with `orchestrate approve`: `HOME`
+ * must be a clean absolute path, then the configuration file below it is
+ * read with `readConfigFile` and parsed with `parseConfig`.
+ */
+export function loadOperatorConfig(
+  fs: ReadOnlyFs,
+  home: string | undefined,
+  uid: number,
+): LoadedConfig {
+  if (home === undefined || !isCleanAbsolute(home)) {
+    return { ok: false, code: 'home-invalid' };
+  }
+  const stateDir = [home === '/' ? '' : home, ...CONFIG_RELATIVE_PATH.slice(0, -1)].join('/');
+  const configPath = `${stateDir}/${CONFIG_RELATIVE_PATH[CONFIG_RELATIVE_PATH.length - 1] ?? ''}`;
+  const configRead = readConfigFile(fs, stateDir, configPath, uid);
+  if (!configRead.ok) {
+    return { ok: false, code: configRead.code };
+  }
+  const config = parseConfig(configRead.bytes);
+  if (!config.ok) {
+    return { ok: false, code: config.code };
+  }
+  return { ok: true, value: config.value, stateDir };
+}
 
 type ConfigOutcome =
   | { readonly ok: true; readonly value: OperatorConfig }
