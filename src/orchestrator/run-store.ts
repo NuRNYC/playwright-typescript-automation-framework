@@ -85,6 +85,26 @@
  * and as `outcome_unknown` if the lock is lost while classifying. Nothing is
  * retried or repaired automatically.
  *
+ * Plan approval (ADR-0014 section 3, approval command; offline integration).
+ * Under the lock, `listTaskRuns` enumerates every run of the task: at most
+ * `TASK_RUN_LIMITS.maxEntries` directory entries, every entry the lock file
+ * or a run directory, and at most `TASK_RUN_LIMITS.maxReadBytes` of log and
+ * state read in total; each run is verified as `readRunForDecision` would,
+ * and the entry list and task directory must be unchanged afterwards. Any
+ * overflow, unsafe or inconsistent entry, or changed inventory refuses the
+ * whole enumeration; no partial list is returned. `readPlanFileDigest`
+ * hashes the run's `plan.canonical.json` with the bounded, owner-only,
+ * no-follow, identity-checked read, independently of the recorded digest.
+ * `recordPlanApproval` appends a caller-frozen `plan_approved` event only
+ * while a fresh verified read still has the caller's basis anchor: it
+ * encodes the event and its exact next anchor once, rechecks the lock and
+ * uses the ordinary log and state write. A failure after the decision read
+ * is classified from one fresh locked read: the original anchor is
+ * `not_recorded`; the expected next anchor with the same binding is recorded
+ * with the final sync unconfirmed; an inconsistent record is refused and
+ * kept; any other valid anchor is `anchor_moved`; a lost lock or an
+ * unreadable record is `outcome_unknown`. Nothing is retried.
+ *
  * Refusals carry fixed codes and reasons only: never paths or content.
  */
 import { createHash } from 'node:crypto';
@@ -94,6 +114,7 @@ import {
   fsyncSync,
   mkdirSync,
   openSync,
+  opendirSync,
   renameSync,
   unlinkSync,
   writeSync,
@@ -143,6 +164,11 @@ export interface RunStoreFs extends ReadOnlyFs {
   readonly fsync: (fd: number) => void;
   readonly rename: (from: string, to: string) => void;
   readonly unlink: (path: string) => void;
+  /**
+   * Lists the names in a directory, in no particular order, stopping after
+   * `max + 1` names so that an overflow is seen without reading the rest.
+   */
+  readonly readDirectory: (path: string, max: number) => readonly string[];
 }
 
 export const DIRECTORY_MODE = 0o700;
@@ -246,6 +272,64 @@ export type PlanPublishRefusal =
 
 export type PlanPublishResult =
   { readonly ok: true; readonly value: PlanPublication } | PlanPublishRefusal;
+
+/** Bounds on one enumeration of a task's runs (`listTaskRuns`). */
+export const TASK_RUN_LIMITS = Object.freeze({
+  /** Directory entries below `runs/<task_id>/`, the lock file included. */
+  maxEntries: 64,
+  /** Log and state bytes read across every run of the enumeration. */
+  maxReadBytes: 256 * 1024 * 1024,
+});
+
+/** Why an enumeration of a task's runs is refused, beside store refusals. */
+export const TASK_RUN_CODES = Object.freeze([
+  /** More than `TASK_RUN_LIMITS.maxEntries` directory entries. */
+  'too_many_entries',
+  /** The runs' logs and states exceed `TASK_RUN_LIMITS.maxReadBytes`. */
+  'read_budget_exceeded',
+  /** An entry that is neither the lock file nor a run directory name. */
+  'unexpected_entry',
+  /** The entries or the task directory changed during the enumeration. */
+  'inventory_changed',
+] as const);
+export type TaskRunCode = (typeof TASK_RUN_CODES)[number];
+
+export type TaskRunsResult =
+  | { readonly ok: true; readonly value: readonly VerifiedRun[] }
+  | StoreRefusal
+  | { readonly ok: false; readonly code: TaskRunCode };
+
+/** Why a run's plan file cannot be hashed for a decision. */
+export type PlanFileReadRefusal =
+  | StoreRefusal
+  | { readonly ok: false; readonly code: 'plan_file_missing' }
+  | { readonly ok: false; readonly code: 'plan_file_unsafe'; readonly reason: PlanFileReason };
+
+export type PlanFileReadResult =
+  { readonly ok: true; readonly value: { readonly digest: string } } | PlanFileReadRefusal;
+
+/** Why an approval append is refused or not known to have happened. */
+export const APPROVAL_RECORD_CODES = Object.freeze([
+  /** The run's verified anchor is not the caller's basis anchor. */
+  'anchor_moved',
+  /** A failure left the original anchor: the event was not recorded. */
+  'not_recorded',
+  /** The lock was lost, or the record unreadable, while classifying. */
+  'outcome_unknown',
+] as const);
+export type ApprovalRecordCode = (typeof APPROVAL_RECORD_CODES)[number];
+
+/** A recorded `plan_approved` event. */
+export interface ApprovalRecord {
+  /** `recorded_sync_unconfirmed`: recorded, but a later sync failed. */
+  readonly kind: 'recorded' | 'recorded_sync_unconfirmed';
+  readonly run: VerifiedRun;
+}
+
+export type ApprovalRecordResult =
+  | { readonly ok: true; readonly value: ApprovalRecord }
+  | StoreRefusal
+  | { readonly ok: false; readonly code: ApprovalRecordCode };
 
 /** An opened store. Opaque; only this module creates one. */
 export interface RunStore {
@@ -785,8 +869,358 @@ export function readRunDiagnostic(
 }
 
 // ---------------------------------------------------------------------------
+// Plan approval
+// ---------------------------------------------------------------------------
+
+/**
+ * Enumerates and verifies every run of the lock's task, for decisions (see
+ * the module comment). Returns the verified runs in run-id order, or one
+ * refusal; never a partial list.
+ */
+export function listTaskRuns(lock: TaskLock): TaskRunsResult {
+  const ls = LOCKS.get(lock);
+  if (ls === undefined || !ls.live) {
+    return refuse('lock_lost');
+  }
+  const st = ls.store;
+  const { fs, uid } = st;
+  const taskDir = join(st.root, 'runs', ls.taskId);
+  try {
+    if (!confirmLock(ls)) {
+      return refuse('lock_lost');
+    }
+    if (!rootStillSafe(st)) {
+      return refuse('store_invalid');
+    }
+    const before = fs.lstat(taskDir);
+    if (!isSafeDirectory(before, uid)) {
+      return inconsistent('unsafe_entry');
+    }
+    const names = listEntries(fs, taskDir);
+    if (names === undefined) {
+      return taskRunRefusal('too_many_entries');
+    }
+    const runIds: string[] = [];
+    for (const name of names) {
+      if (name === LOCK_NAME) {
+        continue;
+      }
+      if (!isRunId(name)) {
+        return taskRunRefusal('unexpected_entry');
+      }
+      runIds.push(name);
+    }
+    const budget: ReadBudget = { remaining: TASK_RUN_LIMITS.maxReadBytes };
+    const runs: VerifiedRun[] = [];
+    for (const runId of runIds) {
+      const read = readVerified(st, ls.taskId, runId, budget);
+      if (!read.ok) {
+        return read.code === 'run_missing' ? taskRunRefusal('inventory_changed') : read;
+      }
+      runs.push(read.value.run);
+    }
+    // The list counts only if the lock was held throughout and the task
+    // directory and its entries held still.
+    if (!confirmLock(ls)) {
+      return refuse('lock_lost');
+    }
+    const after = listEntries(fs, taskDir);
+    if (
+      after === undefined ||
+      !sameNames(names, after) ||
+      !sameDirectory(fs, taskDir, before.identity, uid)
+    ) {
+      return taskRunRefusal('inventory_changed');
+    }
+    return { ok: true, value: Object.freeze(runs) };
+  } catch (error) {
+    return error instanceof ReadBudgetExceeded
+      ? taskRunRefusal('read_budget_exceeded')
+      : inconsistent('unreadable');
+  }
+}
+
+/**
+ * SHA-256 of the run's `plan.canonical.json` as it is now, under the lock:
+ * the bounded, owner-only, no-follow read of a single-link regular file,
+ * which must keep its identity, size and modification time, in run
+ * directories that keep theirs. The recorded digest is not consulted.
+ */
+export function readPlanFileDigest(lock: TaskLock, runId: string): PlanFileReadResult {
+  if (!isRunId(runId)) {
+    return refuse('invalid_id');
+  }
+  const ls = LOCKS.get(lock);
+  if (ls === undefined || !ls.live) {
+    return refuse('lock_lost');
+  }
+  const st = ls.store;
+  const { fs, uid } = st;
+  const runsDir = join(st.root, 'runs');
+  const taskDir = join(runsDir, ls.taskId);
+  const runDir = join(taskDir, runId);
+  const planPath = join(runDir, PLAN_NAME);
+  try {
+    if (!confirmLock(ls)) {
+      return refuse('lock_lost');
+    }
+    if (!rootStillSafe(st)) {
+      return refuse('store_invalid');
+    }
+    const dirs = [runsDir, taskDir, runDir];
+    const identities: string[] = [];
+    for (const dir of dirs) {
+      const info = fs.lstat(dir);
+      if (info === undefined) {
+        return refuse('run_missing');
+      }
+      if (!isSafeDirectory(info, uid)) {
+        return inconsistent('unsafe_entry');
+      }
+      identities.push(info.identity);
+    }
+    const info = fs.lstat(planPath);
+    if (info === undefined) {
+      return { ok: false, code: 'plan_file_missing' };
+    }
+    const unsafe = planFileProblem(info, uid);
+    if (unsafe !== undefined) {
+      return { ok: false, code: 'plan_file_unsafe', reason: unsafe };
+    }
+    const read = readBounded(fs, planPath, {
+      expected: info,
+      maxBytes: MAX_PLAN_BYTES,
+      ownerOnly: { uid },
+    });
+    if (!read.ok) {
+      return { ok: false, code: 'plan_file_unsafe', reason: PLAN_READ_REASONS[read.code] };
+    }
+    const now = fs.lstat(planPath);
+    if (
+      now === undefined ||
+      planFileProblem(now, uid) !== undefined ||
+      now.identity !== info.identity ||
+      now.size !== info.size ||
+      now.mtime !== info.mtime ||
+      dirs.some((dir, i) => fs.lstat(dir)?.identity !== identities[i])
+    ) {
+      return { ok: false, code: 'plan_file_unsafe', reason: 'changed_during_read' };
+    }
+    if (!confirmLock(ls)) {
+      return refuse('lock_lost');
+    }
+    return { ok: true, value: Object.freeze({ digest: sha256(read.bytes) }) };
+  } catch {
+    return { ok: false, code: 'plan_file_unsafe', reason: 'unreadable' };
+  }
+}
+
+/**
+ * Appends a `plan_approved` event under the lock, only while the run's fresh
+ * verified read still has `basis`'s anchor (see the module comment). `event`
+ * is read once into a frozen copy; it and `at` are encoded once, with the
+ * exact next anchor, before anything is written. Never retries.
+ */
+export function recordPlanApproval(
+  lock: TaskLock,
+  basis: VerifiedRun,
+  event: RecordEvent,
+  at: string,
+): ApprovalRecordResult {
+  // Everything up to the lock lookup touches no file.
+  const expected = snapshotBasis(basis);
+  if (expected === undefined) {
+    return refuse('invalid_id');
+  }
+  const frozen = snapshotApprovalEvent(event);
+  if (frozen === undefined) {
+    return { ok: false, code: 'encode_refused', reason: 'bad_event' };
+  }
+  const ls = LOCKS.get(lock);
+  if (ls === undefined || !ls.live) {
+    return refuse('lock_lost');
+  }
+  if (expected.taskId !== ls.taskId) {
+    return refuse('task_mismatch');
+  }
+  const st = ls.store;
+  const { fs, uid } = st;
+  const runDir = join(st.root, 'runs', ls.taskId, expected.runId);
+
+  // The decision read. Nothing is written before it.
+  let fresh: Verified;
+  try {
+    if (!confirmLock(ls)) {
+      return refuse('lock_lost');
+    }
+    if (!rootStillSafe(st)) {
+      return refuse('store_invalid');
+    }
+    const read = readVerified(st, ls.taskId, expected.runId);
+    if (!read.ok) {
+      return read;
+    }
+    fresh = read.value;
+  } catch {
+    return inconsistent('unreadable');
+  }
+  if (!matchesBasis(fresh.run, expected)) {
+    return { ok: false, code: 'anchor_moved' };
+  }
+  // The exact event, state and next anchor, before anything is written.
+  const encoded = encodeNext(fresh.run, frozen.event as unknown as RecordEvent, at);
+  if (!encoded.ok) {
+    return { ok: false, code: 'encode_refused', reason: encoded.reason };
+  }
+  const original = fresh.run.anchor;
+  const next = encoded.run.anchor;
+  try {
+    // The lock must still be this command's after the read, before any write.
+    if (!confirmLock(ls)) {
+      return refuse('lock_lost');
+    }
+    if (!rootStillSafe(st)) {
+      return refuse('store_invalid');
+    }
+    const written = writeEvent(fs, uid, runDir, fresh, encoded.line, encoded.state);
+    if (written !== 'written') {
+      return classifyApproval(ls, expected.runId, frozen.binding, original, next);
+    }
+  } catch {
+    return classifyApproval(ls, expected.runId, frozen.binding, original, next);
+  }
+  return { ok: true, value: Object.freeze({ kind: 'recorded', run: encoded.run }) };
+}
+
+/**
+ * After a failed approval append, classifies the outcome from one fresh
+ * read under the lock. Never retries, writes or repairs.
+ */
+function classifyApproval(
+  ls: LockState,
+  runId: string,
+  binding: Readonly<Record<string, unknown>>,
+  original: { readonly seq: number; readonly hash: string },
+  next: { readonly seq: number; readonly hash: string },
+): ApprovalRecordResult {
+  const st = ls.store;
+  let read: StoreResult<Verified>;
+  try {
+    if (!confirmLock(ls) || !rootStillSafe(st)) {
+      return { ok: false, code: 'outcome_unknown' };
+    }
+    read = readVerified(st, ls.taskId, runId);
+    // The observation counts only if the lock was held throughout.
+    if (!confirmLock(ls)) {
+      return { ok: false, code: 'outcome_unknown' };
+    }
+  } catch {
+    return { ok: false, code: 'outcome_unknown' };
+  }
+  if (!read.ok) {
+    // An inconsistent record is kept and refused; anything unreadable or
+    // missing leaves the outcome unknown.
+    return read.code === 'run_record_inconsistent' && read.reason !== 'unreadable'
+      ? read
+      : { ok: false, code: 'outcome_unknown' };
+  }
+  const { run } = read.value;
+  if (sameAnchor(run.anchor, next)) {
+    return sameBinding(run.binding, binding)
+      ? { ok: true, value: Object.freeze({ kind: 'recorded_sync_unconfirmed', run }) }
+      : inconsistent('binding_inconsistent');
+  }
+  if (sameAnchor(run.anchor, original)) {
+    return { ok: false, code: 'not_recorded' };
+  }
+  return { ok: false, code: 'anchor_moved' };
+}
+
+/**
+ * A frozen copy of a `plan_approved` event and of its binding, reading each
+ * own enumerable field once. Extra keys are kept, so the encoder's
+ * exact-field check still applies to the same values.
+ */
+function snapshotApprovalEvent(event: unknown):
+  | {
+      readonly event: Readonly<Record<string, unknown>>;
+      readonly binding: Readonly<Record<string, unknown>>;
+    }
+  | undefined {
+  try {
+    const outer = snapshotFields(event);
+    if (outer?.type !== 'plan_approved') {
+      return undefined;
+    }
+    const binding = snapshotFields(outer.binding);
+    if (binding === undefined) {
+      return undefined;
+    }
+    return Object.freeze({ event: Object.freeze({ ...outer, binding }), binding });
+  } catch {
+    return undefined;
+  }
+}
+
+function sameBinding(
+  recorded: VerifiedRun['binding'],
+  expected: Readonly<Record<string, unknown>>,
+): boolean {
+  return (
+    recorded !== undefined &&
+    recorded.runId === expected.runId &&
+    recorded.taskPath === expected.taskPath &&
+    recorded.taskInputDigest === expected.taskInputDigest &&
+    recorded.planDigest === expected.planDigest &&
+    recorded.baseCommit === expected.baseCommit
+  );
+}
+
+/** Why a plan file's metadata rules it out, if it does. */
+function planFileProblem(info: FileInfo, uid: number): PlanFileReason | undefined {
+  if (info.kind !== 'file') {
+    return 'not_regular';
+  }
+  if (info.nlink !== 1) {
+    return 'multiple_links';
+  }
+  if (!isOwnerOnly(info, uid)) {
+    return 'permissions';
+  }
+  return info.size > MAX_PLAN_BYTES ? 'too_large' : undefined;
+}
+
+/** The directory's names in sorted order, or `undefined` above the bound. */
+function listEntries(fs: RunStoreFs, path: string): readonly string[] | undefined {
+  const names = fs.readDirectory(path, TASK_RUN_LIMITS.maxEntries);
+  if (!Array.isArray(names) || names.length > TASK_RUN_LIMITS.maxEntries) {
+    return undefined;
+  }
+  if (!names.every((name): name is string => typeof name === 'string')) {
+    throw new Error('unexpected directory entry');
+  }
+  return Object.freeze([...names].sort());
+}
+
+function sameNames(a: readonly string[], b: readonly string[]): boolean {
+  return a.length === b.length && a.every((name, i) => name === b[i]);
+}
+
+function taskRunRefusal(code: TaskRunCode): TaskRunsResult {
+  return { ok: false, code };
+}
+
+// ---------------------------------------------------------------------------
 // Reading
 // ---------------------------------------------------------------------------
+
+/** The bytes an enumeration may still read; shared by every run it reads. */
+interface ReadBudget {
+  remaining: number;
+}
+
+/** Thrown, never returned, when an enumeration's read budget runs out. */
+class ReadBudgetExceeded extends Error {}
 
 interface Verified {
   readonly run: VerifiedRun;
@@ -796,9 +1230,16 @@ interface Verified {
 
 /**
  * Reads both files of a run with bounded, owner-only, no-follow reads, then
- * verifies them against the expected run id and task id.
+ * verifies them against the expected run id and task id. With a `budget`,
+ * the bytes read are charged to it, and running out throws
+ * `ReadBudgetExceeded`.
  */
-function readVerified(st: StoreState, taskId: string, runId: string): StoreResult<Verified> {
+function readVerified(
+  st: StoreState,
+  taskId: string,
+  runId: string,
+  budget?: ReadBudget,
+): StoreResult<Verified> {
   const { fs, uid } = st;
   const runsDir = join(st.root, 'runs');
   const taskDir = join(runsDir, taskId);
@@ -815,14 +1256,26 @@ function readVerified(st: StoreState, taskId: string, runId: string): StoreResul
     }
     identities.push(info.identity);
   }
-  const events = readFile(fs, join(runDir, EVENTS_NAME), RUN_RECORD_LIMITS.maxLogBytes, uid);
+  const events = readFile(
+    fs,
+    join(runDir, EVENTS_NAME),
+    RUN_RECORD_LIMITS.maxLogBytes,
+    uid,
+    budget,
+  );
   if (events === 'missing') {
     return inconsistent('missing_log');
   }
   if (typeof events === 'string') {
     return inconsistent(events);
   }
-  const state = readFile(fs, join(runDir, STATE_NAME), RUN_RECORD_LIMITS.maxStateBytes, uid);
+  const state = readFile(
+    fs,
+    join(runDir, STATE_NAME),
+    RUN_RECORD_LIMITS.maxStateBytes,
+    uid,
+    budget,
+  );
   if (typeof state === 'string' && state !== 'missing') {
     return inconsistent(state);
   }
@@ -862,7 +1315,13 @@ type FileRead =
   | 'unreadable'
   | 'changed_during_read';
 
-function readFile(fs: RunStoreFs, path: string, maxBytes: number, uid: number): FileRead {
+function readFile(
+  fs: RunStoreFs,
+  path: string,
+  maxBytes: number,
+  uid: number,
+  budget?: ReadBudget,
+): FileRead {
   const info = fs.lstat(path);
   if (info === undefined) {
     return 'missing';
@@ -873,9 +1332,26 @@ function readFile(fs: RunStoreFs, path: string, maxBytes: number, uid: number): 
   if (info.size > maxBytes) {
     return 'too_large';
   }
-  const read = readBounded(fs, path, { expected: info, maxBytes, ownerOnly: { uid } });
+  let cap = maxBytes;
+  if (budget !== undefined) {
+    // The stated size is charged before reading, and the read is capped so
+    // that it cannot go past what is left.
+    if (info.size > budget.remaining) {
+      throw new ReadBudgetExceeded();
+    }
+    budget.remaining -= info.size;
+    cap = Math.min(maxBytes, info.size + budget.remaining);
+  }
+  const read = readBounded(fs, path, { expected: info, maxBytes: cap, ownerOnly: { uid } });
   if (!read.ok) {
     return READ_REASONS[read.code];
+  }
+  if (budget !== undefined && read.bytes.length > info.size) {
+    const extra = read.bytes.length - info.size;
+    if (extra > budget.remaining) {
+      throw new ReadBudgetExceeded();
+    }
+    budget.remaining -= extra;
   }
   return { bytes: read.bytes, identity: info.identity };
 }
@@ -1488,5 +1964,20 @@ export const nodeRunStoreFs: RunStoreFs = {
   },
   unlink: (path) => {
     unlinkSync(path);
+  },
+  readDirectory: (path, max) => {
+    const dir = opendirSync(path);
+    const names: string[] = [];
+    try {
+      for (let entry = dir.readSync(); entry !== null; entry = dir.readSync()) {
+        names.push(entry.name);
+        if (names.length > max) {
+          break;
+        }
+      }
+    } finally {
+      dir.closeSync();
+    }
+    return names;
   },
 };
