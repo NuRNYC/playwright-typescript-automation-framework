@@ -372,6 +372,40 @@ any state ─(abort command)→ cancelled
     values. A refused run is never repaired in place: the human starts a
     new run, which needs a new plan and a new approval.
 
+- **Run record format** _(revision — proposed)_.
+  - `events.jsonl` holds one event per line: the RFC 8785 canonical JSON
+    of `{at, event_schema_version: 1, payload, prev_hash, seq, type}`,
+    ending in LF, in strict UTF-8 with no byte-order mark, CR or blank
+    line. An event's hash is the SHA-256 of its canonical bytes without
+    the LF; event 0's `prev_hash` is 64 zeros. `state.json` is exactly the
+    canonical bytes, with no trailing LF, of an object with `anchor`
+    (`hash`, `seq`), `position` (`max_repair_rounds`, `risk`, `round`,
+    `state`), `run_id` and `state_schema_version: 1`.
+  - Event 0 is `run_created`, carrying the run id, task id, task path,
+    task input digest, pinned base commit, risk and repair limit.
+    `plan_ready` carries the plan digest, and `plan_approved` the five
+    binding values, which must equal the genesis values and that plan
+    digest. The other events are the lifecycle events with their own
+    fields; any other type is rejected. `at` is an audit timestamp only:
+    its form is checked, but it never decides anything.
+  - Limits: 16 KiB per event line without its LF, 4,096 events, 64 MiB of
+    log including LFs, and 4 KiB of state, checked before parsing and
+    before any append.
+  - Verification takes the run id the caller expects. It checks the
+    framing and canonical form, the sequence and previous hashes, the
+    genesis and both run ids, a full replay of the lifecycle table, the
+    approval binding, the anchor and the replayed position. A failure is
+    `run_record_inconsistent` with one fixed reason, and no partial
+    record is returned. The encoder applies the same rules to every event
+    it writes, and refuses `plan_ready` without a full digest and
+    `plan_approved` without a full binding.
+  - A replayed `round_approved` event checks only the round number and
+    its order. It is not authority to start a high-risk round until the
+    round digest and inventory binding exist.
+  - These checks detect accidental damage. They cannot detect a
+    consistent rewrite of both files by a process running as the operator
+    (see **Event log** above).
+
 ### 4. Worktrees and Git
 
 - Every coding task runs in its own worktree, outside the main checkout,
