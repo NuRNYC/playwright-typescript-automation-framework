@@ -296,6 +296,37 @@ any state ─(abort command)→ cancelled
   with the approval event. Any mismatch
   moves the run to `approval_invalidated`; a new plan and a new approval are
   required. Approval never carries over to another run.
+- **Lifecycle and approval decisions** _(revision — proposed)_.
+  - The transition table above is a pure function of the run's state,
+    round, risk and repair limit. A `risk: high` run reaches `implementing`
+    only through an event naming the exact pending round; a wrong round,
+    or an approval replayed after its round started, is refused. A
+    `risk: normal` run never enters `awaiting_round_approval`. A
+    transition not in the table is refused with a fixed code and changes
+    nothing. `interrupted` accepts only `abort`; resume and recovery from
+    `paused_for_human` are not yet defined.
+  - Run ids have the form `YYYYMMDDTHHMMSSZ-` followed by eight lowercase
+    hex digits. Digests are exactly 64 lowercase hex digits, and a prefix
+    never matches. The base commit is 40 lowercase hex digits.
+  - `approve` checks all three arguments before any lookup, then refuses
+    with the first applicable code, in this order: `missing_argument`,
+    `malformed_task_path`, `malformed_run_id`, `malformed_plan_digest`,
+    `unknown_run`, `invalid_evidence`, `run_record_mismatch`,
+    `no_pending_approval`, `multiple_pending_approvals`,
+    `pending_approval_is_round`, `other_run_pending`, `task_path_mismatch`,
+    `task_id_mismatch`, `plan_digest_mismatch`, `plan_file_changed`,
+    `task_input_stale`. A malformed recorded or observed value fails
+    closed as `invalid_evidence`. The resolved task path is compared as an
+    exact string. Refusals carry no input text.
+  - Before each round, the run needs a binding for the same run; a missing
+    binding, or one for another run, is `approval_not_established`. The
+    resolved task path, the recomputed task input and plan digests, and
+    the base commit are compared with the binding, and every difference is
+    reported as `approval_invalidated`, in the order `task_path`,
+    `task_input`, `plan`, `base_commit`. The base commit is pinned when the
+    run is created; worktree checks will verify that the worktree was
+    created from it. A moved remote branch tip does not invalidate an
+    approval.
 - **Event log** _(revision — proposed)_. Every transition is appended to
   `events.jsonl` and fsynced before `state.json` is written. Each event
   carries a sequence number starting at 0, the SHA-256 of the previous
