@@ -67,8 +67,27 @@
  * accidents; a process running as the same user can remove or rewrite
  * anything here.
  *
+ * Plan publication (`publishPlan`) is the only way to record `plan_ready`;
+ * `appendEvent` refuses that event before any file-system call. Under the
+ * lock, and only for a run whose fresh verified read still has the
+ * caller's basis anchor, it validates the supplied plan with `validatePlan`,
+ * takes one private copy of the canonical bytes and hashes that copy. It
+ * creates `plan.canonical.json` exclusively (`0600`) in the verified run
+ * directory, or, while the run is still in `planning`, reuses an identical
+ * safe file left by an earlier attempt. It reads the file back with the
+ * bounded, owner-only, no-follow read, fsyncs that verified file and the
+ * run directory, rechecks the lock and the original anchor, and appends the
+ * precomputed `plan_ready` event with the ordinary log and state write. A
+ * conflicting, incomplete or unsafe file is refused and left in place. A
+ * failure after the decision read is classified from one fresh locked read;
+ * it is reported as recorded (with the final sync unconfirmed) only when the
+ * whole expected next anchor is on disk and the plan file still verifies,
+ * and as `outcome_unknown` if the lock is lost while classifying. Nothing is
+ * retried or repaired automatically.
+ *
  * Refusals carry fixed codes and reasons only: never paths or content.
  */
+import { createHash } from 'node:crypto';
 import {
   constants,
   fchmodSync,
@@ -101,6 +120,7 @@ import {
   type VerifiedRun,
 } from './run-record.ts';
 import type { RunState } from './lifecycle.ts';
+import { MAX_PLAN_BYTES, validatePlan } from './plan.ts';
 import { MAX_TASK_ID_LENGTH } from './task-note.ts';
 
 /** File operations the store performs, on top of the read-only boundary. */
@@ -140,6 +160,8 @@ export const STORE_CODES = Object.freeze([
   'encode_refused',
   'run_record_inconsistent',
   'write_failed',
+  /** `appendEvent` was given `plan_ready`; only `publishPlan` records it. */
+  'plan_publication_required',
 ] as const);
 export type StoreCode = (typeof STORE_CODES)[number];
 
@@ -151,6 +173,8 @@ export const STORE_REASONS = Object.freeze([
   'changed_during_read',
   'task_id_mismatch',
   'stale_temp_file',
+  /** A recorded `plan_ready` whose plan file no longer holds its bytes. */
+  'plan_file_changed',
 ] as const);
 export type StoreReason = (typeof STORE_REASONS)[number] | RunRecordReason;
 
@@ -163,6 +187,65 @@ export type StoreRefusal =
   | { readonly ok: false; readonly code: 'encode_refused'; readonly reason: EncodeRefusal };
 
 export type StoreResult<T> = { readonly ok: true; readonly value: T } | StoreRefusal;
+
+/** Why a plan publication is refused or not known to have happened. */
+export const PLAN_PUBLISH_CODES = Object.freeze([
+  /** `validatePlan` refused the plan, or its canonical bytes are unusable. */
+  'plan_refused',
+  /** The run's verified anchor is not the caller's basis anchor. */
+  'anchor_moved',
+  /** No matching plan is recorded and the run is not in `planning`. */
+  'not_planning',
+  /** Another plan is recorded, or other bytes are at the plan path. */
+  'plan_conflict',
+  /** The file at the plan path is unsafe or incomplete; it is kept. */
+  'plan_file_unsafe',
+  /** A failure left the original anchor and no plan file. */
+  'failed_before_publication',
+  /** A failure left the original anchor and an identical plan file. */
+  'plan_unrecorded',
+  /** The lock was lost while classifying a failure. */
+  'outcome_unknown',
+] as const);
+export type PlanPublishCode = (typeof PLAN_PUBLISH_CODES)[number];
+
+/** Why the file at the plan path cannot be used. */
+export const PLAN_FILE_REASONS = Object.freeze([
+  'not_regular',
+  'multiple_links',
+  'permissions',
+  'too_large',
+  'changed_during_read',
+  'unreadable',
+  /** A strict prefix of the expected bytes, as a torn create leaves. */
+  'incomplete',
+] as const);
+export type PlanFileReason = (typeof PLAN_FILE_REASONS)[number];
+
+/** A recorded plan. `planDigest` is the SHA-256 of the file's bytes. */
+export type PlanPublication =
+  | {
+      readonly kind: 'recorded';
+      readonly run: VerifiedRun;
+      readonly planDigest: string;
+      /** Whether an identical file from an earlier attempt was reused. */
+      readonly reusedFile: boolean;
+    }
+  | { readonly kind: 'already_recorded'; readonly run: VerifiedRun; readonly planDigest: string }
+  | {
+      /** Recorded, but a sync after the state rename failed. */
+      readonly kind: 'recorded_sync_unconfirmed';
+      readonly run: VerifiedRun;
+      readonly planDigest: string;
+    };
+
+export type PlanPublishRefusal =
+  | StoreRefusal
+  | { readonly ok: false; readonly code: Exclude<PlanPublishCode, 'plan_file_unsafe'> }
+  | { readonly ok: false; readonly code: 'plan_file_unsafe'; readonly reason: PlanFileReason };
+
+export type PlanPublishResult =
+  { readonly ok: true; readonly value: PlanPublication } | PlanPublishRefusal;
 
 /** An opened store. Opaque; only this module creates one. */
 export interface RunStore {
@@ -193,6 +276,7 @@ const LOCK_NAME = '.lock';
 const EVENTS_NAME = 'events.jsonl';
 const STATE_NAME = 'state.json';
 const TEMP_NAME = 'state.json.tmp';
+const PLAN_NAME = 'plan.canonical.json';
 
 interface StoreState {
   readonly fs: RunStoreFs;
@@ -340,7 +424,7 @@ export function createRun(
   at: string,
 ): StoreResult<VerifiedRun> {
   // One read of each supplied field; everything below uses this snapshot.
-  const supplied = snapshotGenesis(genesis);
+  const supplied = snapshotFields(genesis);
   if (supplied === undefined || !isTaskId(supplied.taskId) || !isRunId(supplied.runId)) {
     return refuse('invalid_id');
   }
@@ -390,6 +474,8 @@ export function createRun(
  * Appends one event under the lock: re-reads and verifies the record, checks
  * the opened log is the verified file at the verified size, writes and syncs
  * the line, then replaces `state.json`. After a `write_failed`, read again.
+ * `plan_ready` is refused (`plan_publication_required`) before any file-system
+ * call: only `publishPlan` records it.
  */
 export function appendEvent(
   lock: TaskLock,
@@ -399,6 +485,20 @@ export function appendEvent(
 ): StoreResult<VerifiedRun> {
   if (!isRunId(runId)) {
     return refuse('invalid_id');
+  }
+  // One read of each supplied field: the type checked here is the type
+  // encoded below.
+  let supplied: Readonly<Record<string, unknown>> | undefined;
+  try {
+    supplied = snapshotFields(event);
+  } catch {
+    supplied = undefined;
+  }
+  if (supplied === undefined) {
+    return { ok: false, code: 'encode_refused', reason: 'bad_event' };
+  }
+  if (supplied.type === 'plan_ready') {
+    return refuse('plan_publication_required');
   }
   const ls = LOCKS.get(lock);
   if (ls === undefined || !ls.live) {
@@ -422,7 +522,7 @@ export function appendEvent(
   } catch {
     return inconsistent('unreadable');
   }
-  const encoded = encodeNext(verified.run, event, at);
+  const encoded = encodeNext(verified.run, supplied as unknown as RecordEvent, at);
   if (!encoded.ok) {
     return { ok: false, code: 'encode_refused', reason: encoded.reason };
   }
@@ -435,34 +535,180 @@ export function appendEvent(
     if (!rootStillSafe(st)) {
       return refuse('store_invalid');
     }
-    const opened = fs.openAppend(join(runDir, EVENTS_NAME));
-    if (!opened.ok) {
+    const written = writeEvent(fs, uid, runDir, verified, encoded.line, encoded.state);
+    if (written === 'not_opened') {
       return refuse('write_failed');
     }
-    let unchanged = false;
-    try {
-      const info = fs.fstat(opened.fd);
-      unchanged =
-        info.kind === 'file' &&
-        info.identity === verified.eventsIdentity &&
-        info.size === verified.run.logBytes &&
-        info.nlink === 1 &&
-        isOwnerOnly(info, uid);
-      if (unchanged) {
-        writeAll(fs, opened.fd, encoded.line);
-        fs.fsync(opened.fd);
-      }
-    } finally {
-      fs.close(opened.fd);
-    }
-    if (!unchanged) {
+    if (written === 'log_changed') {
       return inconsistent('changed_during_read');
     }
-    replaceState(fs, runDir, encoded.state);
   } catch {
     return refuse('write_failed');
   }
   return { ok: true, value: encoded.run };
+}
+
+/**
+ * Publishes a plan for a run in `planning` and records `plan_ready` (see the
+ * module comment). `basis` is the caller's verified read of the run, taken
+ * under this lock; the run's fresh verified read must still have its anchor.
+ * `plan` is validated with `validatePlan`; the store never takes bytes or a
+ * digest from the caller. A retry is always a new, explicit call.
+ */
+export function publishPlan(
+  lock: TaskLock,
+  basis: VerifiedRun,
+  plan: unknown,
+  at: string,
+): PlanPublishResult {
+  // Everything up to the lock lookup touches no file.
+  const expected = snapshotBasis(basis);
+  if (expected === undefined) {
+    return refuse('invalid_id');
+  }
+  const checked = validatePlan(plan);
+  if (!checked.ok) {
+    return publishRefusal('plan_refused');
+  }
+  // One private copy of the canonical bytes: the digest, the file, the
+  // checks and the event all come from it.
+  const bytes = checked.document.bytes();
+  if (bytes.length === 0 || bytes.length > MAX_PLAN_BYTES) {
+    return publishRefusal('plan_refused');
+  }
+  const digest = sha256(bytes);
+  if (digest !== checked.document.sha256) {
+    return publishRefusal('plan_refused');
+  }
+  const ls = LOCKS.get(lock);
+  if (ls === undefined || !ls.live) {
+    return refuse('lock_lost');
+  }
+  if (expected.taskId !== ls.taskId) {
+    return refuse('task_mismatch');
+  }
+  const st = ls.store;
+  const { fs, uid } = st;
+  const runDir = join(st.root, 'runs', ls.taskId, expected.runId);
+  const planPath = join(runDir, PLAN_NAME);
+  const want: PlanBytes = { bytes, digest };
+
+  // The decision read. Nothing is written before it.
+  let fresh: Verified;
+  try {
+    if (!confirmLock(ls)) {
+      return refuse('lock_lost');
+    }
+    if (!rootStillSafe(st)) {
+      return refuse('store_invalid');
+    }
+    const read = readVerified(st, ls.taskId, expected.runId);
+    if (!read.ok) {
+      return read;
+    }
+    fresh = read.value;
+    if (!confirmLock(ls)) {
+      return refuse('lock_lost');
+    }
+  } catch {
+    return inconsistent('unreadable');
+  }
+  if (!matchesBasis(fresh.run, expected)) {
+    return publishRefusal('anchor_moved');
+  }
+  const recorded = fresh.run.planDigest;
+  if (recorded === digest) {
+    // Already published: verify the file, append nothing.
+    let file: PlanFileCheck;
+    try {
+      file = inspectPlanFile(fs, planPath, uid, want);
+      if (!confirmLock(ls)) {
+        return refuse('lock_lost');
+      }
+    } catch {
+      return inconsistent('plan_file_changed');
+    }
+    return file.kind === 'identical'
+      ? published('already_recorded', fresh.run, digest)
+      : inconsistent('plan_file_changed');
+  }
+  if (recorded !== undefined) {
+    return publishRefusal('plan_conflict');
+  }
+  if (fresh.run.position.state !== 'planning') {
+    return publishRefusal('not_planning');
+  }
+  // The exact event, state and next anchor, before anything is written.
+  const encoded = encodeNext(fresh.run, { type: 'plan_ready', planDigest: digest }, at);
+  if (!encoded.ok) {
+    return { ok: false, code: 'encode_refused', reason: encoded.reason };
+  }
+  const original = fresh.run.anchor;
+  const next = encoded.run.anchor;
+
+  let reusedFile: boolean;
+  try {
+    let created = false;
+    if (fs.lstat(planPath) === undefined) {
+      if (!confirmLock(ls)) {
+        return refuse('lock_lost');
+      }
+      if (!rootStillSafe(st)) {
+        return refuse('store_invalid');
+      }
+      // The file goes only into the directory the record was verified in.
+      if (!sameDirectory(fs, runDir, fresh.runDirIdentity, uid)) {
+        return inconsistent('changed_during_read');
+      }
+      created = createPlanFile(fs, planPath, bytes, uid);
+    }
+    const file = inspectPlanFile(fs, planPath, uid, want);
+    if (!sameDirectory(fs, runDir, fresh.runDirIdentity, uid)) {
+      return inconsistent('changed_during_read');
+    }
+    if (file.kind !== 'identical') {
+      // A file this call just wrote must read back identical.
+      return created && (file.kind === 'missing' || file.kind === 'conflict')
+        ? planFileUnsafe('changed_during_read')
+        : planFileRefusal(file);
+    }
+    reusedFile = !created;
+    // New or reused, the verified file and its directory entry are synced
+    // before the event that names it.
+    syncPlanFile(fs, planPath, file.identity, uid);
+    syncDirectory(fs, runDir);
+
+    // The lock and the original anchor are rechecked before the append.
+    if (!confirmLock(ls)) {
+      return refuse('lock_lost');
+    }
+    if (!rootStillSafe(st)) {
+      return refuse('store_invalid');
+    }
+    const again = readVerified(st, ls.taskId, expected.runId);
+    if (!again.ok) {
+      return again;
+    }
+    if (again.value.runDirIdentity !== fresh.runDirIdentity) {
+      return inconsistent('changed_during_read');
+    }
+    if (!sameAnchor(again.value.run.anchor, original)) {
+      return publishRefusal('anchor_moved');
+    }
+    if (!confirmLock(ls)) {
+      return refuse('lock_lost');
+    }
+    if (!rootStillSafe(st)) {
+      return refuse('store_invalid');
+    }
+    const written = writeEvent(fs, uid, runDir, again.value, encoded.line, encoded.state);
+    if (written !== 'written') {
+      return classifyPublication(ls, expected.runId, planPath, want, original, next);
+    }
+  } catch {
+    return classifyPublication(ls, expected.runId, planPath, want, original, next);
+  }
+  return published('recorded', encoded.run, digest, reusedFile);
 }
 
 /** Reads and verifies a run under its task's lock, for decisions. */
@@ -545,6 +791,7 @@ export function readRunDiagnostic(
 interface Verified {
   readonly run: VerifiedRun;
   readonly eventsIdentity: string;
+  readonly runDirIdentity: string;
 }
 
 /**
@@ -597,7 +844,14 @@ function readVerified(st: StoreState, taskId: string, runId: string): StoreResul
   if (verdict.run.genesis.taskId !== taskId) {
     return inconsistent('task_id_mismatch');
   }
-  return { ok: true, value: { run: verdict.run, eventsIdentity: events.identity } };
+  return {
+    ok: true,
+    value: {
+      run: verdict.run,
+      eventsIdentity: events.identity,
+      runDirIdentity: identities[2] ?? '',
+    },
+  };
 }
 
 type FileRead =
@@ -637,8 +891,323 @@ const READ_REASONS: Readonly<Record<ReadCode, Exclude<FileRead, object | 'missin
 };
 
 // ---------------------------------------------------------------------------
+// Plan publication
+// ---------------------------------------------------------------------------
+
+/** The caller's basis, each field read once. */
+interface Basis {
+  readonly runId: string;
+  readonly taskId: string;
+  readonly seq: number;
+  readonly hash: string;
+  readonly eventCount: number;
+}
+
+/** The private canonical bytes and their SHA-256. */
+interface PlanBytes {
+  readonly bytes: Uint8Array;
+  readonly digest: string;
+}
+
+type PlanFileCheck =
+  | { readonly kind: 'missing' }
+  | { readonly kind: 'identical'; readonly identity: string }
+  | { readonly kind: 'conflict' }
+  | { readonly kind: 'unsafe'; readonly reason: PlanFileReason };
+
+function snapshotBasis(basis: unknown): Basis | undefined {
+  try {
+    if (!isRecordLike(basis)) {
+      return undefined;
+    }
+    const { genesis, anchor, eventCount } = basis;
+    if (!isRecordLike(genesis) || !isRecordLike(anchor)) {
+      return undefined;
+    }
+    const { runId, taskId } = genesis;
+    const { seq, hash } = anchor;
+    if (
+      !isRunId(runId) ||
+      !isTaskId(taskId) ||
+      typeof hash !== 'string' ||
+      typeof seq !== 'number' ||
+      !Number.isSafeInteger(seq) ||
+      typeof eventCount !== 'number' ||
+      !Number.isSafeInteger(eventCount)
+    ) {
+      return undefined;
+    }
+    return Object.freeze({ runId, taskId, seq, hash, eventCount });
+  } catch {
+    return undefined;
+  }
+}
+
+function matchesBasis(run: VerifiedRun, basis: Basis): boolean {
+  return (
+    run.genesis.runId === basis.runId &&
+    run.genesis.taskId === basis.taskId &&
+    run.eventCount === basis.eventCount &&
+    sameAnchor(run.anchor, basis)
+  );
+}
+
+function sameAnchor(
+  a: { readonly seq: number; readonly hash: string },
+  b: { readonly seq: number; readonly hash: string },
+): boolean {
+  return a.seq === b.seq && a.hash === b.hash;
+}
+
+/** Whether `path` is still the safe directory with `identity`. */
+function sameDirectory(fs: RunStoreFs, path: string, identity: string, uid: number): boolean {
+  const info = fs.lstat(path);
+  return isSafeDirectory(info, uid) && info.identity === identity;
+}
+
+/**
+ * Reads the plan path with the bounded, owner-only, no-follow read and
+ * compares it with the expected bytes. Never modifies anything.
+ */
+function inspectPlanFile(
+  fs: RunStoreFs,
+  path: string,
+  uid: number,
+  want: PlanBytes,
+): PlanFileCheck {
+  const info = fs.lstat(path);
+  if (info === undefined) {
+    return { kind: 'missing' };
+  }
+  if (info.kind !== 'file') {
+    return { kind: 'unsafe', reason: 'not_regular' };
+  }
+  if (info.nlink !== 1) {
+    return { kind: 'unsafe', reason: 'multiple_links' };
+  }
+  if (!isOwnerOnly(info, uid)) {
+    return { kind: 'unsafe', reason: 'permissions' };
+  }
+  if (info.size > MAX_PLAN_BYTES) {
+    return { kind: 'unsafe', reason: 'too_large' };
+  }
+  const read = readBounded(fs, path, {
+    expected: info,
+    maxBytes: MAX_PLAN_BYTES,
+    ownerOnly: { uid },
+  });
+  if (!read.ok) {
+    return { kind: 'unsafe', reason: PLAN_READ_REASONS[read.code] };
+  }
+  const found = read.bytes;
+  if (sameBytes(found, want.bytes) && sha256(found) === want.digest) {
+    return { kind: 'identical', identity: info.identity };
+  }
+  if (found.length < want.bytes.length && sameBytes(found, want.bytes.subarray(0, found.length))) {
+    return { kind: 'unsafe', reason: 'incomplete' };
+  }
+  return { kind: 'conflict' };
+}
+
+const PLAN_READ_REASONS: Readonly<Record<ReadCode, PlanFileReason>> = {
+  'changed-during-open': 'changed_during_read',
+  'changed-during-read': 'changed_during_read',
+  'not-regular-file': 'not_regular',
+  'multiple-links': 'multiple_links',
+  permissions: 'permissions',
+  'too-large': 'too_large',
+  unreadable: 'unreadable',
+};
+
+/**
+ * Creates the plan file exclusively (`0600`), checks the new file and writes
+ * it fully. Returns `false`, touching nothing, if anything is at the path.
+ * Not synced here: the file is synced once it has been read back.
+ */
+function createPlanFile(fs: RunStoreFs, path: string, bytes: Uint8Array, uid: number): boolean {
+  const opened = fs.openNew(path, FILE_MODE);
+  if (!opened.ok) {
+    return false;
+  }
+  try {
+    fs.fchmod(opened.fd, FILE_MODE);
+    const info = fs.fstat(opened.fd);
+    if (info.kind !== 'file' || info.nlink !== 1 || !isOwnerOnly(info, uid)) {
+      throw new Error('unexpected plan file');
+    }
+    writeAll(fs, opened.fd, bytes);
+  } finally {
+    fs.close(opened.fd);
+  }
+  return true;
+}
+
+/** Opens the verified plan file without following links and fsyncs it. */
+function syncPlanFile(fs: RunStoreFs, path: string, identity: string, uid: number): void {
+  const opened = fs.open(path);
+  if (!opened.ok) {
+    throw new Error('plan file not opened');
+  }
+  try {
+    const info = fs.fstat(opened.fd);
+    if (
+      info.kind !== 'file' ||
+      info.identity !== identity ||
+      info.nlink !== 1 ||
+      !isOwnerOnly(info, uid)
+    ) {
+      throw new Error('plan file changed');
+    }
+    fs.fsync(opened.fd);
+  } finally {
+    fs.close(opened.fd);
+  }
+}
+
+/**
+ * After a failure, classifies the outcome from one fresh read under the
+ * lock. Never retries, writes or repairs.
+ */
+function classifyPublication(
+  ls: LockState,
+  runId: string,
+  planPath: string,
+  want: PlanBytes,
+  original: { readonly seq: number; readonly hash: string },
+  next: { readonly seq: number; readonly hash: string },
+): PlanPublishResult {
+  const st = ls.store;
+  let read: StoreResult<Verified>;
+  let file: PlanFileCheck;
+  try {
+    if (!confirmLock(ls) || !rootStillSafe(st)) {
+      return publishRefusal('outcome_unknown');
+    }
+    read = readVerified(st, ls.taskId, runId);
+    file = inspectPlanFile(st.fs, planPath, st.uid, want);
+    // The observation counts only if the lock was held throughout.
+    if (!confirmLock(ls)) {
+      return publishRefusal('outcome_unknown');
+    }
+  } catch {
+    return publishRefusal('outcome_unknown');
+  }
+  if (!read.ok) {
+    return read;
+  }
+  const { run } = read.value;
+  if (sameAnchor(run.anchor, next)) {
+    return file.kind === 'identical' && run.planDigest === want.digest
+      ? published('recorded_sync_unconfirmed', run, want.digest)
+      : inconsistent('plan_file_changed');
+  }
+  if (!sameAnchor(run.anchor, original)) {
+    return publishRefusal('anchor_moved');
+  }
+  switch (file.kind) {
+    case 'missing':
+      return publishRefusal('failed_before_publication');
+    case 'identical':
+      return publishRefusal('plan_unrecorded');
+    default:
+      return planFileRefusal(file);
+  }
+}
+
+function planFileRefusal(
+  file: Exclude<PlanFileCheck, { readonly kind: 'identical' }>,
+): PlanPublishRefusal {
+  switch (file.kind) {
+    case 'unsafe':
+      return planFileUnsafe(file.reason);
+    case 'conflict':
+      return publishRefusal('plan_conflict');
+    case 'missing':
+      return planFileUnsafe('changed_during_read');
+  }
+}
+
+function published(
+  kind: 'recorded',
+  run: VerifiedRun,
+  planDigest: string,
+  reusedFile: boolean,
+): PlanPublishResult;
+function published(
+  kind: 'already_recorded' | 'recorded_sync_unconfirmed',
+  run: VerifiedRun,
+  planDigest: string,
+): PlanPublishResult;
+function published(
+  kind: PlanPublication['kind'],
+  run: VerifiedRun,
+  planDigest: string,
+  reusedFile = false,
+): PlanPublishResult {
+  const value: PlanPublication =
+    kind === 'recorded' ? { kind, run, planDigest, reusedFile } : { kind, run, planDigest };
+  return { ok: true, value: Object.freeze(value) };
+}
+
+function publishRefusal(code: Exclude<PlanPublishCode, 'plan_file_unsafe'>): PlanPublishRefusal {
+  return { ok: false, code };
+}
+
+function planFileUnsafe(reason: PlanFileReason): PlanPublishRefusal {
+  return { ok: false, code: 'plan_file_unsafe', reason };
+}
+
+function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
+  return a.length === b.length && a.every((byte, i) => byte === b[i]);
+}
+
+function sha256(bytes: Uint8Array): string {
+  return createHash('sha256').update(bytes).digest('hex');
+}
+
+// ---------------------------------------------------------------------------
 // Writing
 // ---------------------------------------------------------------------------
+
+/**
+ * Appends `line` to the verified log and replaces `state.json`. Writes
+ * nothing, and says why, unless the opened log is the verified file at the
+ * verified size. Throws on a failed write.
+ */
+function writeEvent(
+  fs: RunStoreFs,
+  uid: number,
+  runDir: string,
+  verified: Verified,
+  line: Uint8Array,
+  state: Uint8Array,
+): 'written' | 'not_opened' | 'log_changed' {
+  const opened = fs.openAppend(join(runDir, EVENTS_NAME));
+  if (!opened.ok) {
+    return 'not_opened';
+  }
+  let unchanged: boolean;
+  try {
+    const info = fs.fstat(opened.fd);
+    unchanged =
+      info.kind === 'file' &&
+      info.identity === verified.eventsIdentity &&
+      info.size === verified.run.logBytes &&
+      info.nlink === 1 &&
+      isOwnerOnly(info, uid);
+    if (unchanged) {
+      writeAll(fs, opened.fd, line);
+      fs.fsync(opened.fd);
+    }
+  } finally {
+    fs.close(opened.fd);
+  }
+  if (!unchanged) {
+    return 'log_changed';
+  }
+  replaceState(fs, runDir, state);
+  return 'written';
+}
 
 /** Writes all of `bytes`, continuing short writes; zero progress throws. */
 function writeAll(fs: RunStoreFs, fd: number, bytes: Uint8Array): void {
@@ -809,17 +1378,17 @@ function isRecordLike(value: unknown): value is Record<string, unknown> {
 }
 
 /**
- * A frozen plain copy of a supplied genesis, reading each own enumerable
- * field once. Extra keys are kept, so the encoder's exact-field check still
- * applies to the same values.
+ * A frozen plain copy of a supplied genesis or event, reading each own
+ * enumerable field once. Extra keys are kept, so the encoder's exact-field
+ * check still applies to the same values.
  */
-function snapshotGenesis(genesis: unknown): Readonly<Record<string, unknown>> | undefined {
-  if (!isRecordLike(genesis)) {
+function snapshotFields(supplied: unknown): Readonly<Record<string, unknown>> | undefined {
+  if (!isRecordLike(supplied)) {
     return undefined;
   }
   const copy: Record<string, unknown> = {};
-  for (const key of Object.keys(genesis)) {
-    Object.defineProperty(copy, key, { value: genesis[key], enumerable: true });
+  for (const key of Object.keys(supplied)) {
+    Object.defineProperty(copy, key, { value: supplied[key], enumerable: true });
   }
   return Object.freeze(copy);
 }

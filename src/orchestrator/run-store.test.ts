@@ -27,8 +27,15 @@ import {
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 
-import { RUN_RECORD_REASONS, recordedRunFor, type RunGenesis } from './run-record.ts';
 import {
+  RUN_RECORD_REASONS,
+  recordedRunFor,
+  type RunGenesis,
+  type VerifiedRun,
+} from './run-record.ts';
+import {
+  PLAN_FILE_REASONS,
+  PLAN_PUBLISH_CODES,
   STORE_CODES,
   STORE_REASONS,
   acquireTaskLock,
@@ -36,9 +43,12 @@ import {
   createRun,
   nodeRunStoreFs,
   openRunStore,
+  publishPlan,
   readRunDiagnostic,
   readRunForDecision,
   releaseTaskLock,
+  type PlanPublication,
+  type PlanPublishResult,
   type RunStore,
   type RunStoreFs,
   type StoreResult,
@@ -46,14 +56,28 @@ import {
 } from './run-store.ts';
 
 // ---------------------------------------------------------------------------
-// Fixtures (ADR-0014 slice 8; hashes computed independently)
+// Fixtures (ADR-0014 slice 8; hashes computed independently with shasum)
 // ---------------------------------------------------------------------------
 
 const UID = process.getuid?.() ?? -1;
 const TASK = 'approval-task';
 const RUN_ID = '20261130T122332Z-3fa9c1d2';
 const OTHER_RUN_ID = '20261201T080000Z-0badc0de';
-const PLAN_DIGEST = '2'.repeat(64);
+/** A plan schema v1 value, and its RFC 8785 bytes written out by hand. */
+const PLAN = Object.freeze({
+  plan_schema_version: 1,
+  summary: 'Publish the canonical plan.',
+  steps: [{ title: 'Publish the plan', detail: 'Write the canonical plan, then record it.' }],
+  intended_paths: ['src/orchestrator/run-store.ts'],
+  behaviour_change: false,
+  acceptance_checks: ['npm run verify passes'],
+  open_questions: [],
+});
+const PLAN_TEXT =
+  '{"acceptance_checks":["npm run verify passes"],"behaviour_change":false,"intended_paths":["src/orchestrator/run-store.ts"],"open_questions":[],"plan_schema_version":1,"steps":[{"detail":"Write the canonical plan, then record it.","title":"Publish the plan"}],"summary":"Publish the canonical plan."}';
+const PLAN_DIGEST = '700377c980aed40d484d8af90e6ce8eddf7d58596154855ef7eea43f42cc0a10';
+/** Another valid plan, for conflicts. */
+const OTHER_PLAN = Object.freeze({ ...PLAN, summary: 'A different plan.' });
 const AT = ['2026-11-30T12:23:32Z', '2026-11-30T12:25:00Z', '2026-11-30T12:30:00Z'] as const;
 const GENESIS: RunGenesis = Object.freeze({
   runId: RUN_ID,
@@ -73,8 +97,13 @@ const BINDING = Object.freeze({
 });
 const L0 =
   '{"at":"2026-11-30T12:23:32Z","event_schema_version":1,"payload":{"base_commit":"8bf2a5d78ba21d9158bb660504907ea8ecb4fbf8","max_repair_rounds":2,"risk":"normal","run_id":"20261130T122332Z-3fa9c1d2","task_id":"approval-task","task_input_digest":"1111111111111111111111111111111111111111111111111111111111111111","task_path":"/vault/tasks/approval-task.md"},"prev_hash":"0000000000000000000000000000000000000000000000000000000000000000","seq":0,"type":"run_created"}';
-const EVENTS_SHA256 = '6aac68df1a512d2d8f6a37ce30b260a7286a077ab5ca17cec5111dc46ef361c0';
-const STATE_SHA256 = 'f54850c41e60d5a1fef2069dec3682d88d99a5d6bb6a6d29c3af278886c1598d';
+/** The `plan_ready` line `publishPlan` appends for `PLAN` at `AT[1]`. */
+const L1 =
+  '{"at":"2026-11-30T12:25:00Z","event_schema_version":1,"payload":{"plan_digest":"700377c980aed40d484d8af90e6ce8eddf7d58596154855ef7eea43f42cc0a10"},"prev_hash":"fb7dbd5322ae4ed147cc61566acb6a8b6925b92e877e5eeac7304c7573446a67","seq":1,"type":"plan_ready"}';
+const H1 = 'eb5d1d43bdf99cc0acaf14dcf83e2e929d939cc3bb3b6adc9de7373697cd6ee1';
+/** The three-event fixture: genesis, `plan_ready` for `PLAN`, `plan_approved`. */
+const EVENTS_SHA256 = '692e0294a7f59f4e5fbdb31a4cb8b04d84acf8d37412a68af7a8fc21a36c3e2f';
+const STATE_SHA256 = 'fb316613a1513bb8016403360810ea120ea68e9a9c899e67597a0881ebda4f62';
 
 const sha = (bytes: Uint8Array | string): string =>
   createHash('sha256').update(bytes).digest('hex');
@@ -126,21 +155,34 @@ const runDir = (root: string, task = TASK, run = RUN_ID): string => join(root, '
 const eventsPath = (root: string): string => join(runDir(root), 'events.jsonl');
 const statePath = (root: string): string => join(runDir(root), 'state.json');
 const tempPath = (root: string): string => join(runDir(root), 'state.json.tmp');
+const planPath = (root: string): string => join(runDir(root), 'plan.canonical.json');
 const mode = (path: string): number => lstatSync(path).mode & 0o777;
 
-/** Creates the three-event fixture run through the store. */
+/** Publishes `plan` against the run's current verified read. */
+function publish(lock: TaskLock, plan: unknown = PLAN, at: string = AT[1]): PlanPublishResult {
+  const basis = readRunForDecision(lock, RUN_ID);
+  assert.ok(basis.ok, JSON.stringify(basis));
+  return publishPlan(lock, basis.value, plan, at);
+}
+
+function published(result: PlanPublishResult): PlanPublication {
+  assert.ok(result.ok, JSON.stringify(result));
+  return result.value;
+}
+
+/** Creates the three-event fixture run through the store's normal entry points. */
 function createFixture(lock: TaskLock): void {
-  value(createRun(lock, GENESIS, AT[0]));
-  value(appendEvent(lock, RUN_ID, { type: 'plan_ready', planDigest: PLAN_DIGEST }, AT[1]));
+  const created = value(createRun(lock, GENESIS, AT[0]));
+  published(publishPlan(lock, created, PLAN, AT[1]));
   value(appendEvent(lock, RUN_ID, { type: 'plan_approved', binding: BINDING }, AT[2]));
 }
 
 /** SHA-256 of every file in the run directory, by name. */
 function snapshot(root: string): Record<string, string> {
   const out: Record<string, string> = {};
-  for (const name of ['events.jsonl', 'state.json', 'state.json.tmp']) {
+  for (const name of ['events.jsonl', 'state.json', 'state.json.tmp', 'plan.canonical.json']) {
     const path = join(runDir(root), name);
-    if (existsSync(path)) {
+    if (existsSync(path) && lstatSync(path).isFile()) {
       out[name] = sha(readFileSync(path));
     }
   }
@@ -197,9 +239,20 @@ function isOpened(result: unknown): result is { ok: true; fd: number } {
 function recorder(): { fs: RunStoreFs; log: string[] } {
   const log: string[] = [];
   const names = new Map<number, string>();
+  // Read-only descriptors are labelled only once they are synced.
+  const reads = new Map<number, string>();
   const fs = wrap(nodeRunStoreFs, (name, args, call) => {
     const result = call();
     const file = fileName(args[0]);
+    if (name === 'open' && isOpened(result)) {
+      reads.set(result.fd, file);
+    }
+    if (name === 'fsync' && reads.has(args[0] as number)) {
+      names.set(args[0] as number, reads.get(args[0] as number) ?? '?');
+    }
+    if (name === 'close') {
+      reads.delete(args[0] as number);
+    }
     switch (name) {
       case 'mkdir':
         log.push(`mkdir ${file}`);
@@ -237,7 +290,7 @@ function recorder(): { fs: RunStoreFs; log: string[] } {
   return { fs, log };
 }
 
-function code(result: StoreResult<unknown>): string {
+function code(result: StoreResult<unknown> | PlanPublishResult): string {
   assert.equal(result.ok, false);
   return result.ok ? '' : 'reason' in result ? `${result.code}/${result.reason}` : result.code;
 }
@@ -299,7 +352,14 @@ test('ids are checked before any file-system call', (t) => {
       code(appendEvent(lock, run, { type: 'plan_ready', planDigest: PLAN_DIGEST }, AT[1])),
       'invalid_id',
     );
+    const basis = { genesis: { runId: run, taskId: TASK }, anchor: { seq: 0, hash: '0' } };
+    assert.equal(code(publishPlan(lock, basis as never, PLAN, AT[1])), 'invalid_id');
   }
+  for (const task of badTasks) {
+    const basis = { genesis: { runId: RUN_ID, taskId: task }, anchor: { seq: 0, hash: '0' } };
+    assert.equal(code(publishPlan(lock, basis as never, PLAN, AT[1])), 'invalid_id');
+  }
+  assert.equal(code(publishPlan(lock, undefined as never, PLAN, AT[1])), 'invalid_id');
   assert.equal(calls, 0);
 });
 
@@ -314,15 +374,22 @@ test('creating and appending writes the exact fixture bytes with owner-only mode
   const created = value(createRun(lock, GENESIS, AT[0]));
   assert.equal(readFileSync(eventsPath(root), 'utf8'), `${L0}\n`);
   assert.equal(created.eventCount, 1);
-  value(appendEvent(lock, RUN_ID, { type: 'plan_ready', planDigest: PLAN_DIGEST }, AT[1]));
+  published(publishPlan(lock, created, PLAN, AT[1]));
+  assert.equal(readFileSync(eventsPath(root), 'utf8'), `${L0}\n${L1}\n`);
   const last = value(appendEvent(lock, RUN_ID, { type: 'plan_approved', binding: BINDING }, AT[2]));
   assert.equal(sha(readFileSync(eventsPath(root))), EVENTS_SHA256);
   assert.equal(sha(readFileSync(statePath(root))), STATE_SHA256);
+  assert.equal(readFileSync(planPath(root), 'utf8'), PLAN_TEXT);
   assert.equal(existsSync(tempPath(root)), false);
   for (const dir of [join(root, 'runs'), join(root, 'runs', TASK), runDir(root)]) {
     assert.equal(mode(dir), 0o700, dir);
   }
-  for (const file of [eventsPath(root), statePath(root), join(root, 'runs', TASK, '.lock')]) {
+  for (const file of [
+    eventsPath(root),
+    statePath(root),
+    planPath(root),
+    join(root, 'runs', TASK, '.lock'),
+  ]) {
     assert.equal(mode(file), 0o600, file);
   }
   const reread = value(readRunForDecision(lock, RUN_ID));
@@ -355,6 +422,9 @@ test('modes are exact whatever the umask', (t) => {
     assert.equal(mode(runDir(root)), 0o700);
     assert.equal(mode(eventsPath(root)), 0o600);
     assert.equal(mode(statePath(root)), 0o600);
+    assert.equal(mode(planPath(root)), 0o600);
+    assert.equal(lstatSync(planPath(root)).nlink, 1);
+    assert.equal(lstatSync(planPath(root)).uid, UID);
     assert.equal(sha(readFileSync(statePath(root))), STATE_SHA256);
   }
 });
@@ -404,9 +474,7 @@ test('operations happen in the documented order', (t) => {
     `fsync ${RUN_ID}`,
     `close ${RUN_ID}`,
   ]);
-  log.length = 0;
-  value(appendEvent(lock, RUN_ID, { type: 'plan_ready', planDigest: PLAN_DIGEST }, AT[1]));
-  assert.deepEqual(log, [
+  const appendOrder = [
     'openAppend events.jsonl',
     'write events.jsonl',
     'fsync events.jsonl',
@@ -420,7 +488,27 @@ test('operations happen in the documented order', (t) => {
     `openDirectory ${RUN_ID}`,
     `fsync ${RUN_ID}`,
     `close ${RUN_ID}`,
+  ];
+  const basis = value(readRunForDecision(lock, RUN_ID));
+  log.length = 0;
+  published(publishPlan(lock, basis, PLAN, AT[1]));
+  assert.deepEqual(log, [
+    // The plan file is created and written, read back, then synced with
+    // its directory before the event that names it.
+    'openNew plan.canonical.json',
+    'fchmod plan.canonical.json',
+    'write plan.canonical.json',
+    'close plan.canonical.json',
+    'fsync plan.canonical.json',
+    'close plan.canonical.json',
+    `openDirectory ${RUN_ID}`,
+    `fsync ${RUN_ID}`,
+    `close ${RUN_ID}`,
+    ...appendOrder,
   ]);
+  log.length = 0;
+  value(appendEvent(lock, RUN_ID, { type: 'plan_approved', binding: BINDING }, AT[2]));
+  assert.deepEqual(log, appendOrder);
   log.length = 0;
   value(releaseTaskLock(lock));
   // The held lock descriptor is closed only after the lock file is removed.
@@ -465,10 +553,7 @@ test('short writes are continued; zero progress fails without repair', (t) => {
 
   // Zero progress at the first byte: nothing written, the old record stands.
   for (const partial of [0, 5]) {
-    const dir = tempRoot(t);
-    const plainLock = lockFor(openStore(dir));
-    value(createRun(plainLock, GENESIS, AT[0]));
-    value(releaseTaskLock(plainLock));
+    const dir = twoEventRun(t);
     let first = true;
     const stalls = wrap(nodeRunStoreFs, (name, args, call) => {
       if (name === 'write') {
@@ -483,19 +568,19 @@ test('short writes are continued; zero progress fails without repair', (t) => {
     });
     const lock = lockFor(openStore(dir, stalls));
     assert.equal(
-      code(appendEvent(lock, RUN_ID, { type: 'plan_ready', planDigest: PLAN_DIGEST }, AT[1])),
+      code(appendEvent(lock, RUN_ID, { type: 'plan_approved', binding: BINDING }, AT[2])),
       'write_failed',
     );
     value(releaseTaskLock(lock));
     const fresh = lockFor(openStore(dir));
     const read = readRunForDecision(fresh, RUN_ID);
     if (partial === 0) {
-      assert.equal(value(read).eventCount, 1);
+      assert.equal(value(read).eventCount, 2);
     } else {
       assert.equal(code(read), 'run_record_inconsistent/torn_line');
       const before = readFileSync(eventsPath(dir));
       assert.equal(
-        code(appendEvent(fresh, RUN_ID, { type: 'plan_ready', planDigest: PLAN_DIGEST }, AT[1])),
+        code(appendEvent(fresh, RUN_ID, { type: 'plan_approved', binding: BINDING }, AT[2])),
         'run_record_inconsistent/torn_line',
       );
       assert.deepEqual(readFileSync(eventsPath(dir)), before);
@@ -511,8 +596,8 @@ test('short writes are continued; zero progress fails without repair', (t) => {
 function twoEventRun(t: TestContext): string {
   const root = tempRoot(t);
   const lock = lockFor(openStore(root));
-  value(createRun(lock, GENESIS, AT[0]));
-  value(appendEvent(lock, RUN_ID, { type: 'plan_ready', planDigest: PLAN_DIGEST }, AT[1]));
+  const created = value(createRun(lock, GENESIS, AT[0]));
+  published(publishPlan(lock, created, PLAN, AT[1]));
   value(releaseTaskLock(lock));
   return root;
 }
@@ -560,7 +645,7 @@ test('append failures leave a record that a fresh read classifies', (t) => {
   const before = snapshot(root);
   const lock = lockFor(openStore(root));
   assert.equal(
-    code(appendEvent(lock, RUN_ID, { type: 'plan_ready', planDigest: PLAN_DIGEST }, AT[2])),
+    code(appendEvent(lock, RUN_ID, { type: 'start_round' }, AT[2])),
     'encode_refused/illegal_transition',
   );
   assert.deepEqual(snapshot(root), before);
@@ -1202,4 +1287,695 @@ test('an acquisition failure closes the new lock descriptor exactly once', (t) =
     // The lock file stays, so the task remains locked (fail closed).
     assert.equal(code(acquireTaskLock(openStore(root), TASK)), 'task_locked', label);
   }
+});
+
+// ---------------------------------------------------------------------------
+// Plan publication (review 0055 design, prompt 0056)
+// ---------------------------------------------------------------------------
+
+/** A run holding only its genesis event, written with the real adapter. */
+function genesisRun(t: TestContext): string {
+  const root = tempRoot(t);
+  const lock = lockFor(openStore(root));
+  value(createRun(lock, GENESIS, AT[0]));
+  value(releaseTaskLock(lock));
+  return root;
+}
+
+/** Writes `bytes` at the plan path, owner-only. */
+function placePlan(root: string, bytes: string | Uint8Array, fileMode = 0o600): void {
+  writeFileSync(planPath(root), bytes, { mode: fileMode });
+  chmodSync(planPath(root), fileMode);
+}
+
+/** The event count, from a diagnostic read (no lock needed). */
+function eventCount(root: string): number {
+  return value(readRunDiagnostic(openStore(root), TASK, RUN_ID)).eventCount;
+}
+
+/** The SHA-256 the event names, read back from the log without the store. */
+function recordedDigest(root: string): string | undefined {
+  const lines = readFileSync(eventsPath(root), 'utf8').trim().split('\n');
+  const event = lines
+    .map((line) => JSON.parse(line) as { type: string; payload: { plan_digest?: string } })
+    .find((entry) => entry.type === 'plan_ready');
+  return event?.payload.plan_digest;
+}
+
+test('publishing writes the exact canonical plan and records its digest', (t) => {
+  // Independent fixture checks: the hand-written bytes are the digest's.
+  assert.equal(sha(PLAN_TEXT), PLAN_DIGEST);
+  assert.equal(sha(L1), H1);
+  const root = genesisRun(t);
+  const lock = lockFor(openStore(root));
+  const result = published(publish(lock));
+  assert.equal(result.kind, 'recorded');
+  assert.equal(result.planDigest, PLAN_DIGEST);
+  assert.ok(result.kind === 'recorded' && !result.reusedFile);
+  assert.equal(result.run.eventCount, 2);
+  assert.equal(result.run.anchor.seq, 1);
+  assert.equal(result.run.anchor.hash, H1);
+  assert.equal(result.run.position.state, 'awaiting_plan_approval');
+  assert.ok(Object.isFrozen(result));
+  // The file, the event and the fixture agree.
+  const file = readFileSync(planPath(root));
+  assert.equal(file.toString('utf8'), PLAN_TEXT);
+  assert.equal(sha(file), PLAN_DIGEST);
+  assert.equal(recordedDigest(root), PLAN_DIGEST);
+  assert.equal(readFileSync(eventsPath(root), 'utf8'), `${L0}\n${L1}\n`);
+  const info = lstatSync(planPath(root));
+  assert.equal(info.mode & 0o777, 0o600);
+  assert.equal(info.nlink, 1);
+  assert.equal(info.isFile(), true);
+  assert.deepEqual(value(readRunForDecision(lock, RUN_ID)), result.run);
+  assert.equal(value(readRunDiagnostic(openStore(root), TASK, RUN_ID)).planDigest, PLAN_DIGEST);
+});
+
+test('a generic append refuses plan_ready before any file-system call', (t) => {
+  const root = genesisRun(t);
+  let calls = 0;
+  const counting = wrap(nodeRunStoreFs, (_name, _args, call) => {
+    calls++;
+    return call();
+  });
+  const lock = lockFor(openStore(root, counting));
+  const before = snapshot(root);
+  calls = 0;
+  assert.equal(
+    code(appendEvent(lock, RUN_ID, { type: 'plan_ready', planDigest: PLAN_DIGEST }, AT[1])),
+    'plan_publication_required',
+  );
+  // The type is read once: a getter cannot show one type to the check and
+  // another to the encoder.
+  let reads = 0;
+  const shifty = { planDigest: PLAN_DIGEST } as Record<string, unknown>;
+  Object.defineProperty(shifty, 'type', {
+    enumerable: true,
+    get: () => (++reads === 1 ? 'plan_ready' : 'abort'),
+  });
+  assert.equal(
+    code(appendEvent(lock, RUN_ID, shifty as never, AT[1])),
+    'plan_publication_required',
+  );
+  assert.equal(reads, 1);
+  assert.equal(code(appendEvent(lock, RUN_ID, null as never, AT[1])), 'encode_refused/bad_event');
+  assert.equal(calls, 0);
+  assert.deepEqual(snapshot(root), before);
+  assert.equal(existsSync(planPath(root)), false);
+  assert.equal(eventCount(root), 1);
+  assert.ok(STORE_CODES.includes('plan_publication_required'));
+});
+
+test('an invalid plan or a bad basis is refused before any file-system call', (t) => {
+  const root = genesisRun(t);
+  let calls = 0;
+  const counting = wrap(nodeRunStoreFs, (_name, _args, call) => {
+    calls++;
+    return call();
+  });
+  const lock = lockFor(openStore(root, counting));
+  const basis = value(readRunForDecision(lock, RUN_ID));
+  calls = 0;
+  let getterCalls = 0;
+  const withGetter = { ...PLAN } as Record<string, unknown>;
+  Object.defineProperty(withGetter, 'summary', {
+    enumerable: true,
+    get: () => {
+      getterCalls++;
+      return 'x';
+    },
+  });
+  const tooLarge = {
+    ...PLAN,
+    steps: Array.from({ length: 20 }, () => ({ title: 't', detail: 'd'.repeat(4000) })),
+  };
+  for (const plan of [
+    undefined,
+    {},
+    { ...PLAN, extra: true },
+    { ...PLAN, plan_schema_version: 2 },
+    withGetter,
+    tooLarge,
+  ]) {
+    assert.equal(code(publishPlan(lock, basis, plan, AT[1])), 'plan_refused');
+  }
+  assert.equal(getterCalls, 0);
+  // A basis for another task is refused before the record is read.
+  const otherTask = { ...basis, genesis: { ...basis.genesis, taskId: 'other-task' } };
+  assert.equal(code(publishPlan(lock, otherTask, PLAN, AT[1])), 'task_mismatch');
+  assert.equal(calls, 0);
+  assert.equal(existsSync(planPath(root)), false);
+  // A bad timestamp is refused by the encoder before the file is created.
+  assert.equal(code(publishPlan(lock, basis, PLAN, 'yesterday')), 'encode_refused/bad_timestamp');
+  assert.equal(existsSync(planPath(root)), false);
+  assert.equal(eventCount(root), 1);
+});
+
+test('a changed caller value after the call cannot change the published bytes', (t) => {
+  const root = genesisRun(t);
+  const lock = lockFor(openStore(root));
+  const plan = structuredClone({ ...PLAN }) as { summary: string };
+  const basis = value(readRunForDecision(lock, RUN_ID));
+  const result = published(publishPlan(lock, basis, plan, AT[1]));
+  plan.summary = 'changed later';
+  assert.equal(readFileSync(planPath(root), 'utf8'), PLAN_TEXT);
+  assert.equal(result.planDigest, sha(readFileSync(planPath(root))));
+});
+
+test('a repeated request appends nothing and verifies the file', (t) => {
+  const root = genesisRun(t);
+  const lock = lockFor(openStore(root));
+  const stale = value(readRunForDecision(lock, RUN_ID));
+  published(publishPlan(lock, stale, PLAN, AT[1]));
+  const before = snapshot(root);
+  const inode = lstatSync(planPath(root)).ino;
+  // A fresh basis: already recorded, nothing written.
+  const again = published(publish(lock, PLAN, AT[2]));
+  assert.equal(again.kind, 'already_recorded');
+  assert.equal(again.planDigest, PLAN_DIGEST);
+  assert.equal(again.run.eventCount, 2);
+  assert.deepEqual(snapshot(root), before);
+  assert.equal(lstatSync(planPath(root)).ino, inode);
+  // The basis taken before publication has moved.
+  assert.equal(code(publishPlan(lock, stale, PLAN, AT[2])), 'anchor_moved');
+  // Another plan conflicts with the recorded one.
+  assert.equal(code(publish(lock, OTHER_PLAN, AT[2])), 'plan_conflict');
+  assert.deepEqual(snapshot(root), before);
+  // Still recorded after approval.
+  value(appendEvent(lock, RUN_ID, { type: 'plan_approved', binding: BINDING }, AT[2]));
+  assert.equal(published(publish(lock)).kind, 'already_recorded');
+  assert.equal(code(publish(lock, OTHER_PLAN)), 'plan_conflict');
+});
+
+test('a recorded plan whose file changed is inconsistent, and nothing is repaired', (t) => {
+  const changes: [string, (root: string) => void][] = [
+    ['edited', (root) => placePlan(root, `${PLAN_TEXT} `)],
+    ['removed', (root) => unlinkSync(planPath(root))],
+    [
+      'replaced by a symlink',
+      (root) => {
+        const target = join(root, 'elsewhere.json');
+        placePlan(root, PLAN_TEXT);
+        writeFileSync(target, PLAN_TEXT, { mode: 0o600 });
+        unlinkSync(planPath(root));
+        symlinkSync(target, planPath(root));
+      },
+    ],
+    ['loosened', (root) => chmodSync(planPath(root), 0o644)],
+  ];
+  for (const [label, change] of changes) {
+    const root = twoEventRun(t);
+    change(root);
+    const before = snapshot(root);
+    const lock = lockFor(openStore(root));
+    assert.equal(code(publish(lock)), 'run_record_inconsistent/plan_file_changed', label);
+    assert.deepEqual(snapshot(root), before, label);
+    assert.equal(eventCount(root), 2, label);
+  }
+});
+
+test('an identical file from an earlier attempt is reused, synced, then recorded', (t) => {
+  const root = genesisRun(t);
+  placePlan(root, PLAN_TEXT);
+  const inode = lstatSync(planPath(root)).ino;
+  const { fs, log } = recorder();
+  const lock = lockFor(openStore(root, fs));
+  const basis = value(readRunForDecision(lock, RUN_ID));
+  log.length = 0;
+  const result = published(publishPlan(lock, basis, PLAN, AT[1]));
+  assert.ok(result.kind === 'recorded' && result.reusedFile);
+  assert.equal(lstatSync(planPath(root)).ino, inode);
+  assert.equal(readFileSync(eventsPath(root), 'utf8'), `${L0}\n${L1}\n`);
+  assert.deepEqual(log, [
+    // No create: the verified file and its directory are synced, then the
+    // event is appended.
+    'fsync plan.canonical.json',
+    'close plan.canonical.json',
+    `openDirectory ${RUN_ID}`,
+    `fsync ${RUN_ID}`,
+    `close ${RUN_ID}`,
+    'openAppend events.jsonl',
+    'write events.jsonl',
+    'fsync events.jsonl',
+    'close events.jsonl',
+    'openNew state.json.tmp',
+    'fchmod state.json.tmp',
+    'write state.json.tmp',
+    'fsync state.json.tmp',
+    'close state.json.tmp',
+    'rename state.json.tmp state.json',
+    `openDirectory ${RUN_ID}`,
+    `fsync ${RUN_ID}`,
+    `close ${RUN_ID}`,
+  ]);
+});
+
+test('conflicting, incomplete and unsafe files are refused and preserved', (t) => {
+  const cases: [string, (root: string) => void, string][] = [
+    ['different bytes', (root) => placePlan(root, `${PLAN_TEXT} `), 'plan_conflict'],
+    [
+      'another plan',
+      (root) => placePlan(root, PLAN_TEXT.replace('Publish', 'Change')),
+      'plan_conflict',
+    ],
+    ['a prefix', (root) => placePlan(root, PLAN_TEXT.slice(0, 40)), 'plan_file_unsafe/incomplete'],
+    ['empty', (root) => placePlan(root, ''), 'plan_file_unsafe/incomplete'],
+    ['group-readable', (root) => placePlan(root, PLAN_TEXT, 0o640), 'plan_file_unsafe/permissions'],
+    [
+      'a second link',
+      (root) => {
+        placePlan(root, PLAN_TEXT);
+        linkSync(planPath(root), join(root, 'second-name'));
+      },
+      'plan_file_unsafe/multiple_links',
+    ],
+    [
+      'a symlink to an identical file',
+      (root) => {
+        const target = join(root, 'target.json');
+        writeFileSync(target, PLAN_TEXT, { mode: 0o600 });
+        symlinkSync(target, planPath(root));
+      },
+      'plan_file_unsafe/not_regular',
+    ],
+    [
+      'a directory',
+      (root) => mkdirSync(planPath(root), { mode: 0o700 }),
+      'plan_file_unsafe/not_regular',
+    ],
+  ];
+  for (const [label, prepare, expected] of cases) {
+    const root = genesisRun(t);
+    prepare(root);
+    const before = snapshot(root);
+    const info = lstatSync(planPath(root));
+    const lock = lockFor(openStore(root));
+    assert.equal(code(publish(lock)), expected, label);
+    // Preserved: same object, same bytes; nothing recorded.
+    assert.deepEqual(snapshot(root), before, label);
+    const after = lstatSync(planPath(root));
+    assert.equal(after.ino, info.ino, label);
+    assert.equal(after.mode, info.mode, label);
+    assert.equal(eventCount(root), 1, label);
+    // A retry gives the same refusal.
+    assert.equal(code(publish(lock)), expected, label);
+  }
+  // The symlink target is never opened.
+  const root = genesisRun(t);
+  const target = join(root, 'target.json');
+  writeFileSync(target, PLAN_TEXT, { mode: 0o600 });
+  symlinkSync(target, planPath(root));
+  let opened = false;
+  const watching = wrap(nodeRunStoreFs, (name, args, call) => {
+    if ((name === 'open' || name === 'openNew') && fileName(args[0]) === 'target.json') {
+      opened = true;
+    }
+    return call();
+  });
+  assert.equal(code(publish(lockFor(openStore(root, watching)))), 'plan_file_unsafe/not_regular');
+  assert.equal(opened, false);
+  assert.equal(readFileSync(target, 'utf8'), PLAN_TEXT);
+  // A too-large file is refused before any byte is read.
+  const large = genesisRun(t);
+  placePlan(large, PLAN_TEXT);
+  truncateSync(planPath(large), 64 * 1024 + 1);
+  let planOpens = 0;
+  const opens = wrap(nodeRunStoreFs, (name, args, call) => {
+    if (name === 'open' && fileName(args[0]) === 'plan.canonical.json') planOpens++;
+    return call();
+  });
+  const lock = lockFor(openStore(large, opens));
+  assert.equal(code(publish(lock)), 'plan_file_unsafe/too_large');
+  assert.equal(planOpens, 0);
+  assert.equal(lstatSync(planPath(large)).size, 64 * 1024 + 1);
+});
+
+test('only a run in planning can publish a first plan', (t) => {
+  const root = genesisRun(t);
+  const lock = lockFor(openStore(root));
+  value(appendEvent(lock, RUN_ID, { type: 'abort' }, AT[1]));
+  assert.equal(code(publish(lock, PLAN, AT[2])), 'not_planning');
+  assert.equal(existsSync(planPath(root)), false);
+  // Not reused either, even if identical.
+  placePlan(root, PLAN_TEXT);
+  assert.equal(code(publish(lock, PLAN, AT[2])), 'not_planning');
+  assert.equal(eventCount(root), 2);
+});
+
+test('a moved anchor or an inconsistent record stops publication', (t) => {
+  // An earlier basis.
+  const root = genesisRun(t);
+  const lock = lockFor(openStore(root));
+  const basis = value(readRunForDecision(lock, RUN_ID));
+  value(appendEvent(lock, RUN_ID, { type: 'abort' }, AT[1]));
+  const before = snapshot(root);
+  assert.equal(code(publishPlan(lock, basis, PLAN, AT[2])), 'anchor_moved');
+  assert.deepEqual(snapshot(root), before);
+  assert.equal(existsSync(planPath(root)), false);
+  // A basis with the right ids but another anchor.
+  const forged = { ...basis, anchor: { seq: 0, hash: 'f'.repeat(64) } };
+  assert.equal(code(publishPlan(lock, forged as VerifiedRun, PLAN, AT[2])), 'anchor_moved');
+
+  // Inconsistent records: no plan file is created.
+  const damages: [string, (root: string) => void][] = [
+    [
+      'run_record_inconsistent/torn_line',
+      (r) => writeFileSync(eventsPath(r), '{"at', { flag: 'a' }),
+    ],
+    ['run_record_inconsistent/stale_temp_file', (r) => placeTemp(r)],
+    ['run_record_inconsistent/missing_state', (r) => unlinkSync(statePath(r))],
+  ];
+  for (const [expected, damage] of damages) {
+    const dir = genesisRun(t);
+    const damagedLock = lockFor(openStore(dir));
+    const good = value(readRunForDecision(damagedLock, RUN_ID));
+    damage(dir);
+    const snap = snapshot(dir);
+    assert.equal(code(publishPlan(damagedLock, good, PLAN, AT[1])), expected);
+    assert.deepEqual(snapshot(dir), snap);
+    assert.equal(existsSync(planPath(dir)), false);
+  }
+
+  // The record moves after the plan file is written, before the append.
+  const moving = genesisRun(t);
+  const scratch = genesisRun(t);
+  const scratchLock = lockFor(openStore(scratch));
+  value(appendEvent(scratchLock, RUN_ID, { type: 'abort' }, AT[1]));
+  value(releaseTaskLock(scratchLock));
+  const movedEvents = readFileSync(eventsPath(scratch));
+  const movedState = readFileSync(statePath(scratch));
+  const mover = wrap(nodeRunStoreFs, (name, args, call) => {
+    const result = call();
+    if (name === 'openDirectory' && fileName(args[0]) === RUN_ID && existsSync(planPath(moving))) {
+      // Another writer's complete append: same files, new anchor.
+      writeFileSync(eventsPath(moving), movedEvents);
+      writeFileSync(statePath(moving), movedState);
+    }
+    return result;
+  });
+  const movingLock = lockFor(openStore(moving, mover));
+  assert.equal(code(publish(movingLock)), 'anchor_moved');
+  assert.equal(readFileSync(eventsPath(moving)).equals(movedEvents), true);
+  // The identical file stays; the run is no longer in planning.
+  assert.equal(readFileSync(planPath(moving), 'utf8'), PLAN_TEXT);
+});
+
+function placeTemp(root: string): void {
+  writeFileSync(tempPath(root), 'leftover', { mode: 0o600 });
+}
+
+test('losing the lock stops publication and is reported', (t) => {
+  // Lost before the call: nothing is created.
+  const root = genesisRun(t);
+  const lock = lockFor(openStore(root));
+  const basis = value(readRunForDecision(lock, RUN_ID));
+  const lockPath = join(root, 'runs', TASK, '.lock');
+  unlinkSync(lockPath);
+  writeFileSync(lockPath, 'someone else', { mode: 0o600 });
+  assert.equal(code(publishPlan(lock, basis, PLAN, AT[1])), 'lock_lost');
+  assert.equal(existsSync(planPath(root)), false);
+  assert.equal(readFileSync(lockPath, 'utf8'), 'someone else');
+
+  // Lost while the plan file is written: the file stays, nothing is recorded,
+  // and an explicit retry under a new lock reuses it.
+  const during = genesisRun(t);
+  const duringLock = join(during, 'runs', TASK, '.lock');
+  const stealing = wrap(nodeRunStoreFs, (name, args, call) => {
+    const result = call();
+    if (name === 'openNew' && fileName(args[0]) === 'plan.canonical.json') {
+      unlinkSync(duringLock);
+      writeFileSync(duringLock, 'someone else', { mode: 0o600 });
+    }
+    return result;
+  });
+  const stolen = lockFor(openStore(during, stealing));
+  assert.equal(code(publish(stolen)), 'lock_lost');
+  assert.equal(readFileSync(planPath(during), 'utf8'), PLAN_TEXT);
+  assert.equal(readFileSync(duringLock, 'utf8'), 'someone else');
+  unlinkSync(duringLock);
+  assert.equal(eventCount(during), 1);
+  const retry = lockFor(openStore(during));
+  const result = published(publish(retry));
+  assert.ok(result.kind === 'recorded' && result.reusedFile);
+
+  // Lost after a failed append, before classification: the outcome is unknown.
+  const after = genesisRun(t);
+  const afterLock = join(after, 'runs', TASK, '.lock');
+  let fsyncs = 0;
+  let eventsFd = -1;
+  const failing = wrap(nodeRunStoreFs, (name, args, call) => {
+    if (name === 'fsync' && args[0] === eventsFd) {
+      fsyncs++;
+      unlinkSync(afterLock);
+      writeFileSync(afterLock, 'someone else', { mode: 0o600 });
+      throw new Error('injected failure');
+    }
+    const opened = call();
+    if (name === 'openAppend' && isOpened(opened)) {
+      eventsFd = opened.fd;
+    }
+    return opened;
+  });
+  assert.equal(code(publish(lockFor(openStore(after, failing)))), 'outcome_unknown');
+  assert.equal(fsyncs, 1);
+  assert.equal(readFileSync(afterLock, 'utf8'), 'someone else');
+});
+
+test('injected failures are classified from a fresh locked read', (t) => {
+  type Expect = {
+    result: string;
+    events: number;
+    file: 'none' | 'plan' | 'partial';
+    retry: string;
+  };
+  const cases: [keyof RunStoreFs, string, number, Expect][] = [
+    // Before the plan file exists.
+    [
+      'openNew',
+      'plan.canonical.json',
+      1,
+      { result: 'failed_before_publication', events: 1, file: 'none', retry: 'recorded' },
+    ],
+    [
+      'fchmod',
+      'plan.canonical.json',
+      1,
+      {
+        result: 'plan_file_unsafe/incomplete',
+        events: 1,
+        file: 'partial',
+        retry: 'plan_file_unsafe/incomplete',
+      },
+    ],
+    // The file is complete but not recorded.
+    [
+      'fsync',
+      'plan.canonical.json',
+      1,
+      { result: 'plan_unrecorded', events: 1, file: 'plan', retry: 'reused' },
+    ],
+    ['fsync', RUN_ID, 1, { result: 'plan_unrecorded', events: 1, file: 'plan', retry: 'reused' }],
+    [
+      'openAppend',
+      'events.jsonl',
+      1,
+      { result: 'plan_unrecorded', events: 1, file: 'plan', retry: 'reused' },
+    ],
+    [
+      'write',
+      'events.jsonl',
+      1,
+      { result: 'plan_unrecorded', events: 1, file: 'plan', retry: 'reused' },
+    ],
+    // During the append: inconsistent, preserved, never repaired.
+    [
+      'fsync',
+      'events.jsonl',
+      1,
+      {
+        result: 'run_record_inconsistent/anchor_mismatch',
+        events: -1,
+        file: 'plan',
+        retry: 'run_record_inconsistent/anchor_mismatch',
+      },
+    ],
+    [
+      'openNew',
+      'state.json.tmp',
+      1,
+      {
+        result: 'run_record_inconsistent/anchor_mismatch',
+        events: -1,
+        file: 'plan',
+        retry: 'run_record_inconsistent/anchor_mismatch',
+      },
+    ],
+    [
+      'write',
+      'state.json.tmp',
+      1,
+      {
+        result: 'run_record_inconsistent/anchor_mismatch',
+        events: -1,
+        file: 'plan',
+        retry: 'run_record_inconsistent/anchor_mismatch',
+      },
+    ],
+    [
+      'rename',
+      'state.json.tmp',
+      1,
+      {
+        result: 'run_record_inconsistent/anchor_mismatch',
+        events: -1,
+        file: 'plan',
+        retry: 'run_record_inconsistent/anchor_mismatch',
+      },
+    ],
+    // After the state rename: recorded, the last sync unconfirmed.
+    [
+      'fsync',
+      RUN_ID,
+      2,
+      { result: 'recorded_sync_unconfirmed', events: 2, file: 'plan', retry: 'already_recorded' },
+    ],
+  ];
+  for (const [method, file, nth, expect] of cases) {
+    const label = `${method} ${file} ${nth}`;
+    const root = genesisRun(t);
+    const lock = lockFor(openStore(root, failOn(method, file, nth)));
+    const result = publish(lock);
+    if (expect.result === 'recorded_sync_unconfirmed') {
+      const value = published(result);
+      assert.equal(value.kind, 'recorded_sync_unconfirmed', label);
+      assert.equal(value.planDigest, PLAN_DIGEST, label);
+      assert.equal(value.run.anchor.hash, H1, label);
+      assert.equal(recordedDigest(root), sha(readFileSync(planPath(root))), label);
+    } else {
+      assert.equal(code(result), expect.result, label);
+    }
+    if (expect.file === 'none') {
+      assert.equal(existsSync(planPath(root)), false, label);
+    } else if (expect.file === 'plan') {
+      assert.equal(readFileSync(planPath(root), 'utf8'), PLAN_TEXT, label);
+    } else {
+      assert.ok(PLAN_TEXT.startsWith(readFileSync(planPath(root), 'utf8')), label);
+      assert.ok(readFileSync(planPath(root)).length < PLAN_TEXT.length, label);
+    }
+    value(releaseTaskLock(lock));
+    if (expect.events > 0) {
+      assert.equal(eventCount(root), expect.events, label);
+    }
+    // An explicit retry with the real adapter and a fresh basis.
+    const snap = snapshot(root);
+    const fresh = lockFor(openStore(root));
+    const basis = readRunForDecision(fresh, RUN_ID);
+    if (!basis.ok) {
+      assert.equal(code(basis), expect.retry, label);
+      assert.deepEqual(snapshot(root), snap, label);
+      continue;
+    }
+    const retried = publishPlan(fresh, basis.value, PLAN, AT[1]);
+    if (
+      expect.retry === 'recorded' ||
+      expect.retry === 'reused' ||
+      expect.retry === 'already_recorded'
+    ) {
+      const done = published(retried);
+      assert.equal(
+        done.kind,
+        expect.retry === 'already_recorded' ? 'already_recorded' : 'recorded',
+        label,
+      );
+      if (done.kind === 'recorded') {
+        assert.equal(done.reusedFile, expect.retry === 'reused', label);
+      }
+      assert.equal(readFileSync(eventsPath(root), 'utf8'), `${L0}\n${L1}\n`, label);
+    } else {
+      assert.equal(code(retried), expect.retry, label);
+      assert.deepEqual(snapshot(root), snap, label);
+    }
+  }
+});
+
+test('a torn event line is preserved and refuses every retry', (t) => {
+  const root = genesisRun(t);
+  let eventsFd = -1;
+  const tearing = wrap(nodeRunStoreFs, (name, _args, call) => {
+    const result = call();
+    if (name === 'openAppend' && isOpened(result)) {
+      eventsFd = result.fd;
+    }
+    return result;
+  });
+  const torn = wrap(tearing, (name, args, call) => {
+    if (name === 'write' && args[0] === eventsFd) {
+      const [fd, bytes, offset] = args as [number, Uint8Array, number, number];
+      nodeRunStoreFs.write(fd, bytes, offset, 12);
+      throw new Error('injected failure');
+    }
+    return call();
+  });
+  const lock = lockFor(openStore(root, torn));
+  assert.equal(code(publish(lock)), 'run_record_inconsistent/torn_line');
+  value(releaseTaskLock(lock));
+  const before = snapshot(root);
+  const fresh = lockFor(openStore(root));
+  assert.equal(code(readRunForDecision(fresh, RUN_ID)), 'run_record_inconsistent/torn_line');
+  assert.deepEqual(snapshot(root), before);
+  assert.equal(readFileSync(planPath(root), 'utf8'), PLAN_TEXT);
+});
+
+test('a plan file that reads back differently is never recorded', (t) => {
+  const root = genesisRun(t);
+  let planFd = -1;
+  const altering = wrap(nodeRunStoreFs, (name, args, call) => {
+    const result = call();
+    if (name === 'open' && fileName(args[0]) === 'plan.canonical.json' && isOpened(result)) {
+      planFd = result.fd;
+    }
+    if (name === 'read' && args[0] === planFd && typeof result === 'number' && result > 0) {
+      const buffer = args[1] as Uint8Array;
+      const at = args[2] as number;
+      buffer[at] = 0x20;
+    }
+    return result;
+  });
+  const lock = lockFor(openStore(root, altering));
+  assert.equal(code(publish(lock)), 'plan_file_unsafe/changed_during_read');
+  value(releaseTaskLock(lock));
+  assert.equal(eventCount(root), 1);
+  assert.equal(readFileSync(planPath(root), 'utf8'), PLAN_TEXT);
+});
+
+test('publication refusals carry fixed codes only', (t) => {
+  const root = genesisRun(t);
+  placePlan(root, `${PLAN_TEXT} `);
+  const lock = lockFor(openStore(root));
+  const results: PlanPublishResult[] = [
+    publish(lock),
+    publish(lock, {}),
+    publishPlan(lock, value(readRunForDecision(lock, RUN_ID)), PLAN, 'bad'),
+  ];
+  chmodSync(planPath(root), 0o644);
+  results.push(publish(lock));
+  for (const result of results) {
+    assert.equal(result.ok, false);
+    const json = JSON.stringify(result);
+    assert.ok(!json.includes(root), json);
+    assert.ok(!json.includes('canonical'), json);
+    assert.ok(!json.includes('Publish'), json);
+    assert.ok(
+      !result.ok &&
+        ((STORE_CODES as readonly string[]).includes(result.code) ||
+          (PLAN_PUBLISH_CODES as readonly string[]).includes(result.code)),
+    );
+    if (!result.ok && result.code === 'plan_file_unsafe') {
+      assert.ok(PLAN_FILE_REASONS.includes(result.reason));
+    }
+  }
+  for (const list of [PLAN_PUBLISH_CODES, PLAN_FILE_REASONS] as readonly (readonly string[])[]) {
+    assert.ok(Object.isFrozen(list));
+  }
+  assert.ok(STORE_REASONS.includes('plan_file_changed'));
 });
