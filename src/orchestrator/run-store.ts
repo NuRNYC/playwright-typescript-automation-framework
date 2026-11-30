@@ -105,6 +105,27 @@
  * kept; any other valid anchor is `anchor_moved`; a lost lock or an
  * unreadable record is `outcome_unknown`. Nothing is retried.
  *
+ * Offline inspection (ADR-0014 sections 3 and 12; `status` and `show-plan`).
+ * `inspectRunById`, `inspectTaskRuns` and `inspectPlanById` take **no** lock,
+ * never create, open for writing, sync, rename or remove anything, and use
+ * only the read-only operations of the adapter plus `readDirectory`. They
+ * are diagnostic snapshots, never decision evidence. A run id is located
+ * with one bounded listing of `runs/` (at most `TASK_RUN_LIMITS.maxEntries`
+ * names, each a task id naming a safe directory) and one `lstat` of
+ * `runs/<task_id>/<run_id>` per task; no task directory is listed for it.
+ * An unsafe candidate, an unexpected name, more than one match or a listing
+ * that differs when read again is refused. A task's runs are enumerated
+ * under the same entry and read bounds as `listTaskRuns`, verified with the
+ * same reader, and refused whole on any overflow, unsafe, inconsistent or
+ * changed entry. `inspectPlanById` requires a recorded plan digest, reads the
+ * plan file with the bounded, owner-only, no-follow read, requires its exact
+ * SHA-256 to equal the recorded digest and its bytes to be the canonical
+ * bytes of a valid plan, then reads the run again and requires the same
+ * anchor before returning the plan. Any observed change is refused, never
+ * retried. What a snapshot cannot show: a change made and undone between
+ * two observations, a consistent rewrite of both record files, or anything
+ * that happens after it returns.
+ *
  * Refusals carry fixed codes and reasons only: never paths or content.
  */
 import { createHash } from 'node:crypto';
@@ -141,8 +162,9 @@ import {
   type VerifiedRun,
 } from './run-record.ts';
 import type { RunState } from './lifecycle.ts';
-import { MAX_PLAN_BYTES, validatePlan } from './plan.ts';
-import { MAX_TASK_ID_LENGTH } from './task-note.ts';
+import { MAX_PLAN_BYTES, validatePlan, type Plan } from './plan.ts';
+import { acceptPlanBytes } from './plan-json.ts';
+import { MAX_TASK_ID_LENGTH, type Risk } from './task-note.ts';
 
 /** File operations the store performs, on top of the read-only boundary. */
 export interface RunStoreFs extends ReadOnlyFs {
@@ -201,6 +223,10 @@ export const STORE_REASONS = Object.freeze([
   'stale_temp_file',
   /** A recorded `plan_ready` whose plan file no longer holds its bytes. */
   'plan_file_changed',
+  /** Plan file bytes with the recorded digest that are not a valid plan. */
+  'plan_invalid',
+  /** Plan file bytes with the recorded digest that are not canonical. */
+  'plan_not_canonical',
 ] as const);
 export type StoreReason = (typeof STORE_REASONS)[number] | RunRecordReason;
 
@@ -955,11 +981,6 @@ export function readPlanFileDigest(lock: TaskLock, runId: string): PlanFileReadR
     return refuse('lock_lost');
   }
   const st = ls.store;
-  const { fs, uid } = st;
-  const runsDir = join(st.root, 'runs');
-  const taskDir = join(runsDir, ls.taskId);
-  const runDir = join(taskDir, runId);
-  const planPath = join(runDir, PLAN_NAME);
   try {
     if (!confirmLock(ls)) {
       return refuse('lock_lost');
@@ -967,44 +988,9 @@ export function readPlanFileDigest(lock: TaskLock, runId: string): PlanFileReadR
     if (!rootStillSafe(st)) {
       return refuse('store_invalid');
     }
-    const dirs = [runsDir, taskDir, runDir];
-    const identities: string[] = [];
-    for (const dir of dirs) {
-      const info = fs.lstat(dir);
-      if (info === undefined) {
-        return refuse('run_missing');
-      }
-      if (!isSafeDirectory(info, uid)) {
-        return inconsistent('unsafe_entry');
-      }
-      identities.push(info.identity);
-    }
-    const info = fs.lstat(planPath);
-    if (info === undefined) {
-      return { ok: false, code: 'plan_file_missing' };
-    }
-    const unsafe = planFileProblem(info, uid);
-    if (unsafe !== undefined) {
-      return { ok: false, code: 'plan_file_unsafe', reason: unsafe };
-    }
-    const read = readBounded(fs, planPath, {
-      expected: info,
-      maxBytes: MAX_PLAN_BYTES,
-      ownerOnly: { uid },
-    });
+    const read = readPlanBytes(st, ls.taskId, runId);
     if (!read.ok) {
-      return { ok: false, code: 'plan_file_unsafe', reason: PLAN_READ_REASONS[read.code] };
-    }
-    const now = fs.lstat(planPath);
-    if (
-      now === undefined ||
-      planFileProblem(now, uid) !== undefined ||
-      now.identity !== info.identity ||
-      now.size !== info.size ||
-      now.mtime !== info.mtime ||
-      dirs.some((dir, i) => fs.lstat(dir)?.identity !== identities[i])
-    ) {
-      return { ok: false, code: 'plan_file_unsafe', reason: 'changed_during_read' };
+      return read;
     }
     if (!confirmLock(ls)) {
       return refuse('lock_lost');
@@ -1013,6 +999,64 @@ export function readPlanFileDigest(lock: TaskLock, runId: string): PlanFileReadR
   } catch {
     return { ok: false, code: 'plan_file_unsafe', reason: 'unreadable' };
   }
+}
+
+/**
+ * The run's `plan.canonical.json` bytes as they are now: the bounded,
+ * owner-only, no-follow read of a single-link regular file, which must keep
+ * its identity, size and modification time, in run directories that keep
+ * theirs. Takes and checks no lock; may throw.
+ */
+function readPlanBytes(
+  st: StoreState,
+  taskId: string,
+  runId: string,
+): { readonly ok: true; readonly bytes: Uint8Array } | PlanFileReadRefusal {
+  const { fs, uid } = st;
+  const runsDir = join(st.root, 'runs');
+  const taskDir = join(runsDir, taskId);
+  const runDir = join(taskDir, runId);
+  const planPath = join(runDir, PLAN_NAME);
+  const dirs = [runsDir, taskDir, runDir];
+  const identities: string[] = [];
+  for (const dir of dirs) {
+    const info = fs.lstat(dir);
+    if (info === undefined) {
+      return refuse('run_missing');
+    }
+    if (!isSafeDirectory(info, uid)) {
+      return inconsistent('unsafe_entry');
+    }
+    identities.push(info.identity);
+  }
+  const info = fs.lstat(planPath);
+  if (info === undefined) {
+    return { ok: false, code: 'plan_file_missing' };
+  }
+  const unsafe = planFileProblem(info, uid);
+  if (unsafe !== undefined) {
+    return { ok: false, code: 'plan_file_unsafe', reason: unsafe };
+  }
+  const read = readBounded(fs, planPath, {
+    expected: info,
+    maxBytes: MAX_PLAN_BYTES,
+    ownerOnly: { uid },
+  });
+  if (!read.ok) {
+    return { ok: false, code: 'plan_file_unsafe', reason: PLAN_READ_REASONS[read.code] };
+  }
+  const now = fs.lstat(planPath);
+  if (
+    now === undefined ||
+    planFileProblem(now, uid) !== undefined ||
+    now.identity !== info.identity ||
+    now.size !== info.size ||
+    now.mtime !== info.mtime ||
+    dirs.some((dir, i) => fs.lstat(dir)?.identity !== identities[i])
+  ) {
+    return { ok: false, code: 'plan_file_unsafe', reason: 'changed_during_read' };
+  }
+  return { ok: true, bytes: read.bytes };
 }
 
 /**
@@ -1208,6 +1252,355 @@ function sameNames(a: readonly string[], b: readonly string[]): boolean {
 
 function taskRunRefusal(code: TaskRunCode): TaskRunsResult {
   return { ok: false, code };
+}
+
+// ---------------------------------------------------------------------------
+// Lock-free inspection
+// ---------------------------------------------------------------------------
+
+/** Why an inspection is refused, beside store and enumeration refusals. */
+export const INSPECTION_CODES = Object.freeze([
+  /** The run id names a run directory under more than one task. */
+  'ambiguous_run',
+  /** `show-plan` for a run with no recorded plan digest. */
+  'plan_not_recorded',
+] as const);
+export type InspectionCode = (typeof INSPECTION_CODES)[number];
+
+export type InspectionRefusal =
+  | StoreRefusal
+  | { readonly ok: false; readonly code: TaskRunCode | InspectionCode | 'plan_file_missing' }
+  | { readonly ok: false; readonly code: 'plan_file_unsafe'; readonly reason: PlanFileReason };
+
+export type InspectionResult<T> = { readonly ok: true; readonly value: T } | InspectionRefusal;
+
+/** Fixed lifecycle fields and validated identifiers of one verified run. */
+export interface RunInspection {
+  readonly taskId: string;
+  readonly runId: string;
+  readonly state: RunState;
+  readonly round: number;
+  readonly risk: Risk;
+  readonly maxRepairRounds: 0 | 1 | 2;
+  readonly eventCount: number;
+  readonly planDigest: string | undefined;
+  readonly approved: boolean;
+}
+
+/** A recorded plan whose file bytes were verified against the record. */
+export interface PlanInspection {
+  readonly run: RunInspection;
+  /** The recorded digest, equal to the SHA-256 of the bytes `plan` came from. */
+  readonly planDigest: string;
+  readonly plan: Plan;
+}
+
+/** Where a located run is, with the identities observed while locating it. */
+interface Located {
+  readonly taskId: string;
+  readonly runsIdentity: string;
+  readonly taskIdentity: string;
+  readonly runIdentity: string;
+}
+
+/**
+ * Locates `runId` across every task and returns its verified, lock-free
+ * snapshot (see the module comment). Diagnostic only.
+ */
+export function inspectRunById(store: RunStore, runId: string): InspectionResult<RunInspection> {
+  if (!isRunId(runId)) {
+    return refuse('invalid_id');
+  }
+  const st = STORES.get(store);
+  if (st === undefined) {
+    return refuse('store_invalid');
+  }
+  try {
+    if (!rootStillSafe(st)) {
+      return refuse('store_invalid');
+    }
+    const located = locateRun(st, runId);
+    if (!located.ok) {
+      return located;
+    }
+    const read = readLocated(st, located.value, runId);
+    if (!read.ok) {
+      return read;
+    }
+    if (!rootStillSafe(st)) {
+      return refuse('store_invalid');
+    }
+    return { ok: true, value: inspectionOf(read.value.run) };
+  } catch {
+    return inconsistent('unreadable');
+  }
+}
+
+/**
+ * Every run of `taskId`, verified, in run-id order, as one lock-free
+ * snapshot within `TASK_RUN_LIMITS`; or one refusal, never a partial list.
+ * A task with no run directory yet has no runs. Diagnostic only.
+ */
+export function inspectTaskRuns(
+  store: RunStore,
+  taskId: string,
+): InspectionResult<readonly RunInspection[]> {
+  if (!isTaskId(taskId)) {
+    return refuse('invalid_id');
+  }
+  const st = STORES.get(store);
+  if (st === undefined) {
+    return refuse('store_invalid');
+  }
+  const { fs, uid } = st;
+  const runsDir = join(st.root, 'runs');
+  const taskDir = join(runsDir, taskId);
+  try {
+    if (!rootStillSafe(st)) {
+      return refuse('store_invalid');
+    }
+    const runs = fs.lstat(runsDir);
+    if (runs !== undefined && !isSafeDirectory(runs, uid)) {
+      return inconsistent('unsafe_entry');
+    }
+    const task = runs === undefined ? undefined : fs.lstat(taskDir);
+    if (runs === undefined || task === undefined) {
+      // Nothing recorded for this task, if that still holds.
+      const unchanged =
+        runs === undefined
+          ? fs.lstat(runsDir) === undefined
+          : sameDirectory(fs, runsDir, runs.identity, uid) && fs.lstat(taskDir) === undefined;
+      return unchanged && rootStillSafe(st)
+        ? { ok: true, value: Object.freeze([]) }
+        : { ok: false, code: 'inventory_changed' };
+    }
+    if (!isSafeDirectory(task, uid)) {
+      return inconsistent('unsafe_entry');
+    }
+    const names = listEntries(fs, taskDir);
+    if (names === undefined) {
+      return { ok: false, code: 'too_many_entries' };
+    }
+    const runIds: string[] = [];
+    for (const name of names) {
+      if (name === LOCK_NAME) {
+        continue;
+      }
+      if (!isRunId(name)) {
+        return { ok: false, code: 'unexpected_entry' };
+      }
+      runIds.push(name);
+    }
+    const budget: ReadBudget = { remaining: TASK_RUN_LIMITS.maxReadBytes };
+    const verified: Verified[] = [];
+    for (const runId of runIds) {
+      const read = readVerified(st, taskId, runId, budget);
+      if (!read.ok) {
+        return read.code === 'run_missing' ? { ok: false, code: 'inventory_changed' } : read;
+      }
+      verified.push(read.value);
+    }
+    // The snapshot counts only if the listing, the task and runs directories
+    // and every run directory read held still.
+    const after = listEntries(fs, taskDir);
+    if (
+      after === undefined ||
+      !sameNames(names, after) ||
+      !sameDirectory(fs, runsDir, runs.identity, uid) ||
+      !sameDirectory(fs, taskDir, task.identity, uid) ||
+      verified.some(
+        (v, i) => !sameDirectory(fs, join(taskDir, runIds[i] ?? ''), v.runDirIdentity, uid),
+      )
+    ) {
+      return { ok: false, code: 'inventory_changed' };
+    }
+    if (!rootStillSafe(st)) {
+      return refuse('store_invalid');
+    }
+    return { ok: true, value: Object.freeze(verified.map((v) => inspectionOf(v.run))) };
+  } catch (error) {
+    return error instanceof ReadBudgetExceeded
+      ? { ok: false, code: 'read_budget_exceeded' }
+      : inconsistent('unreadable');
+  }
+}
+
+/**
+ * Locates `runId`, requires a recorded plan digest, and returns the plan
+ * only after its file's exact bytes hash to that digest, are the canonical
+ * bytes of a valid plan, and a second verified read of the run shows the
+ * same anchor (see the module comment). Diagnostic only.
+ */
+export function inspectPlanById(store: RunStore, runId: string): InspectionResult<PlanInspection> {
+  if (!isRunId(runId)) {
+    return refuse('invalid_id');
+  }
+  const st = STORES.get(store);
+  if (st === undefined) {
+    return refuse('store_invalid');
+  }
+  try {
+    if (!rootStillSafe(st)) {
+      return refuse('store_invalid');
+    }
+    const located = locateRun(st, runId);
+    if (!located.ok) {
+      return located;
+    }
+    const first = readLocated(st, located.value, runId);
+    if (!first.ok) {
+      return first;
+    }
+    const digest = first.value.run.planDigest;
+    if (digest === undefined) {
+      return { ok: false, code: 'plan_not_recorded' };
+    }
+    const file = readPlanBytes(st, located.value.taskId, runId);
+    if (!file.ok) {
+      return file;
+    }
+    if (sha256(file.bytes) !== digest) {
+      return inconsistent('plan_file_changed');
+    }
+    const accepted = acceptPlanBytes(file.bytes);
+    if (!accepted.ok) {
+      return inconsistent('plan_invalid');
+    }
+    if (!sameBytes(accepted.document.bytes(), file.bytes) || accepted.document.sha256 !== digest) {
+      return inconsistent('plan_not_canonical');
+    }
+    // The verified anchor must not have moved while the plan was read.
+    const second = readLocated(st, located.value, runId);
+    if (!second.ok) {
+      return second;
+    }
+    if (
+      second.value.eventsIdentity !== first.value.eventsIdentity ||
+      !sameAnchor(second.value.run.anchor, first.value.run.anchor) ||
+      second.value.run.eventCount !== first.value.run.eventCount ||
+      second.value.run.planDigest !== digest
+    ) {
+      return inconsistent('changed_during_read');
+    }
+    if (!rootStillSafe(st)) {
+      return refuse('store_invalid');
+    }
+    return {
+      ok: true,
+      value: Object.freeze({
+        run: inspectionOf(second.value.run),
+        planDigest: digest,
+        plan: accepted.plan,
+      }),
+    };
+  } catch {
+    return inconsistent('unreadable');
+  }
+}
+
+/**
+ * Finds the one task whose directory holds `runId`: one bounded listing of
+ * `runs/`, then one `lstat` per task. Every name must be a task id naming a
+ * safe directory, and a candidate must be a safe directory. The listing and
+ * every directory observed must be unchanged afterwards.
+ */
+function locateRun(st: StoreState, runId: string): InspectionResult<Located> {
+  const { fs, uid } = st;
+  const runsDir = join(st.root, 'runs');
+  const runs = fs.lstat(runsDir);
+  if (runs === undefined) {
+    return refuse('run_missing');
+  }
+  if (!isSafeDirectory(runs, uid)) {
+    return inconsistent('unsafe_entry');
+  }
+  const names = listEntries(fs, runsDir);
+  if (names === undefined) {
+    return { ok: false, code: 'too_many_entries' };
+  }
+  const tasks: { readonly path: string; readonly identity: string }[] = [];
+  const matches: Located[] = [];
+  for (const name of names) {
+    if (!isTaskId(name)) {
+      return { ok: false, code: 'unexpected_entry' };
+    }
+    const taskDir = join(runsDir, name);
+    const task = fs.lstat(taskDir);
+    if (task === undefined) {
+      return { ok: false, code: 'inventory_changed' };
+    }
+    if (!isSafeDirectory(task, uid)) {
+      return inconsistent('unsafe_entry');
+    }
+    tasks.push({ path: taskDir, identity: task.identity });
+    const candidate = fs.lstat(join(taskDir, runId));
+    if (candidate === undefined) {
+      continue;
+    }
+    if (!isSafeDirectory(candidate, uid)) {
+      return inconsistent('unsafe_entry');
+    }
+    matches.push({
+      taskId: name,
+      runsIdentity: runs.identity,
+      taskIdentity: task.identity,
+      runIdentity: candidate.identity,
+    });
+  }
+  const after = listEntries(fs, runsDir);
+  if (
+    after === undefined ||
+    !sameNames(names, after) ||
+    !sameDirectory(fs, runsDir, runs.identity, uid) ||
+    tasks.some((task) => !sameDirectory(fs, task.path, task.identity, uid)) ||
+    matches.some(
+      (match) => !sameDirectory(fs, join(runsDir, match.taskId, runId), match.runIdentity, uid),
+    )
+  ) {
+    return { ok: false, code: 'inventory_changed' };
+  }
+  const [only, ...others] = matches;
+  if (only === undefined) {
+    return refuse('run_missing');
+  }
+  if (others.length > 0) {
+    return { ok: false, code: 'ambiguous_run' };
+  }
+  return { ok: true, value: only };
+}
+
+/** `readVerified` of a located run, which must still be where it was found. */
+function readLocated(st: StoreState, located: Located, runId: string): StoreResult<Verified> {
+  const read = readVerified(st, located.taskId, runId);
+  if (!read.ok) {
+    return read;
+  }
+  const { fs, uid } = st;
+  const runsDir = join(st.root, 'runs');
+  const taskDir = join(runsDir, located.taskId);
+  if (
+    read.value.runDirIdentity !== located.runIdentity ||
+    !sameDirectory(fs, runsDir, located.runsIdentity, uid) ||
+    !sameDirectory(fs, taskDir, located.taskIdentity, uid) ||
+    !sameDirectory(fs, join(taskDir, runId), located.runIdentity, uid)
+  ) {
+    return inconsistent('changed_during_read');
+  }
+  return read;
+}
+
+function inspectionOf(run: VerifiedRun): RunInspection {
+  return Object.freeze({
+    taskId: run.genesis.taskId,
+    runId: run.genesis.runId,
+    state: run.position.state,
+    round: run.position.round,
+    risk: run.position.risk,
+    maxRepairRounds: run.position.maxRepairRounds,
+    eventCount: run.eventCount,
+    planDigest: run.planDigest,
+    approved: run.binding !== undefined,
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -1841,11 +2234,13 @@ function isCleanAbsolute(path: string): boolean {
     .every((segment) => segment !== '' && segment !== '.' && segment !== '..');
 }
 
-function isTaskId(value: unknown): value is string {
+/** The task-note `task_id` rule, as the store applies it to directory names. */
+export function isTaskId(value: unknown): value is string {
   return typeof value === 'string' && value.length <= MAX_TASK_ID_LENGTH && TASK_ID.test(value);
 }
 
-function isRunId(value: unknown): value is string {
+/** The run id form (ADR-0014 section 3), as the store applies it. */
+export function isRunId(value: unknown): value is string {
   return typeof value === 'string' && RUN_ID.test(value);
 }
 

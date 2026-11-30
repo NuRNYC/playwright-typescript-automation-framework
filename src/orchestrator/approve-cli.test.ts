@@ -768,8 +768,9 @@ test('the actual CLI dispatches approve from any working directory', (t) => {
   ) as { at: string };
   assert.match(approved.at, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/);
 
-  // `validate` keeps its own usage line for anything that is not `approve`.
-  const other = cli(['status'], w.home, w.vault);
+  // `validate` keeps its own usage line for anything that is not `approve`
+  // or an inspection command (`status` and `show-plan`, inspect-cli.ts).
+  const other = cli(['show-round'], w.home, w.vault);
   assert.equal(other.status, 2);
   assert.equal(other.stderr, `${USAGE}\n`);
 });

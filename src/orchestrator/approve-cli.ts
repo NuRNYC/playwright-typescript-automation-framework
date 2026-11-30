@@ -190,7 +190,7 @@ export function parseApproveArgs(argv: readonly string[]): ApprovalArgs | undefi
 // ---------------------------------------------------------------------------
 
 /** `realpath` of a clean absolute path, or `undefined`. */
-function resolveRoot(fs: RunStoreFs, path: string): string | undefined {
+export function resolveRoot(fs: RunStoreFs, path: string): string | undefined {
   if (!isCleanAbsolute(path)) {
     return undefined;
   }
