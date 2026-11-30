@@ -406,6 +406,48 @@ any state ─(abort command)→ cancelled
     consistent rewrite of both files by a process running as the operator
     (see **Event log** above).
 
+- **Run store** _(revision — proposed)_.
+  - Below a root chosen by the caller (the production location is still
+    open question 13), each run lives in `runs/<task_id>/<run_id>/`, with
+    `events.jsonl` and `state.json`. Ids are checked before any file is
+    touched. The root and every directory below it must be real
+    directories owned by the operator with no group or other permission
+    bits. Files must be regular, owner-only and single-link, and are
+    never opened through a symlink. New directories are created `0700`
+    and new files `0600`, exactly, whatever the umask. Reads are bounded
+    by the run record limits, and the record is verified against the
+    expected run id and the requested task id.
+  - A per-task lock file, created exclusively and held for one command,
+    is required to create a run, to append, and for any read that a
+    decision depends on. Its identity, single link, owner and owner-only
+    mode are checked at acquisition, before every use, again after a
+    decision read and before the first append write, and before release
+    (after rechecking the store root). Any mismatch ends the lock for
+    good, and the file found is left in place; only the matching file is
+    removed. A lock left behind by a crash is not recovered
+    automatically. A separate diagnostic read for status works without
+    the lock and may see a write in progress.
+  - A new run is created from one snapshot of the supplied values, so the
+    task check, the directory and the recorded genesis always agree.
+    Lock and path checks are made by path, so they assume no other
+    process replaces a directory on the path between a check and its
+    use.
+  - A run is created with an exclusive directory, so an existing run is
+    never overwritten. An append first re-reads and verifies the record,
+    then checks that the opened log is the same file at the verified
+    size. The log line is written in full and fsynced; the new state is
+    written to `state.json.tmp`, fsynced and renamed into place, and the
+    directory is fsynced. Every new directory entry is followed by an
+    fsync of its parent. After a failed write, only a fresh verified read
+    tells the old record, the new record or an inconsistent one apart.
+    Torn lines, anchors behind the log and stale temporary files are left
+    as they are, never repaired.
+  - These rules assume a local APFS volume on macOS, atomic same-directory
+    rename and the documented open flags. Tests show the order of the
+    operations; durability across power loss is not demonstrated. The
+    lock only coordinates orchestrator commands: a process running as the
+    operator can remove it.
+
 ### 4. Worktrees and Git
 
 - Every coding task runs in its own worktree, outside the main checkout,
