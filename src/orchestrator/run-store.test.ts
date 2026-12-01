@@ -2674,32 +2674,38 @@ test('mixed versions are refused on read, and one task may hold both versions', 
 });
 
 test('existing store codes keep their order; budget refusals carry fixed codes only', (t) => {
-  assert.deepEqual([...STORE_CODES], [
-    'store_invalid',
-    'invalid_id',
-    'task_locked',
-    'lock_lost',
-    'task_mismatch',
-    'run_exists',
-    'run_missing',
-    'encode_refused',
-    'run_record_inconsistent',
-    'write_failed',
-    'plan_publication_required',
-    'options_invalid',
-    'budget_append_required',
-  ]);
-  assert.deepEqual([...STORE_REASONS], [
-    'missing_log',
-    'unsafe_entry',
-    'unreadable',
-    'changed_during_read',
-    'task_id_mismatch',
-    'stale_temp_file',
-    'plan_file_changed',
-    'plan_invalid',
-    'plan_not_canonical',
-  ]);
+  assert.deepEqual(
+    [...STORE_CODES],
+    [
+      'store_invalid',
+      'invalid_id',
+      'task_locked',
+      'lock_lost',
+      'task_mismatch',
+      'run_exists',
+      'run_missing',
+      'encode_refused',
+      'run_record_inconsistent',
+      'write_failed',
+      'plan_publication_required',
+      'options_invalid',
+      'budget_append_required',
+    ],
+  );
+  assert.deepEqual(
+    [...STORE_REASONS],
+    [
+      'missing_log',
+      'unsafe_entry',
+      'unreadable',
+      'changed_during_read',
+      'task_id_mismatch',
+      'stale_temp_file',
+      'plan_file_changed',
+      'plan_invalid',
+      'plan_not_canonical',
+    ],
+  );
   const budgetCodes = ['anchor_moved', 'version_mismatch', 'not_recorded', 'outcome_unknown'];
   assert.deepEqual([...BUDGET_APPEND_CODES], budgetCodes);
   assert.ok(Object.isFrozen(BUDGET_APPEND_CODES));
