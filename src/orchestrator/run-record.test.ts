@@ -20,6 +20,7 @@ import {
 import { RUN_EVENT_TYPES } from './lifecycle.ts';
 import {
   BUDGET_EVENT_SCHEMA_VERSION,
+  BUDGET_STATE_MATRIX,
   ENCODE_REFUSALS,
   EVENT_SCHEMA_VERSION,
   EVENT_SCHEMA_VERSIONS,
@@ -1214,11 +1215,12 @@ test('version 2 genesis differs from version 1 only in the envelope version', ()
 });
 
 test('version 2 budget events chain like any event and never move the position', () => {
+  // 0093: the refusal is a plan call, so it stays in `planning` (the state
+  // matrix) and ends the log as a recoverable tail.
   const steps = [
     S.genesis(),
     W.reserved('attempt-1'),
     W.settled('attempt-1'),
-    S.planReady(),
     W.refused('attempt-2'),
   ];
   const { lines, hashes } = chain(steps, 2);
@@ -1226,7 +1228,6 @@ test('version 2 budget events chain like any event and never move the position',
   const written = write([
     budget(B.reserved('attempt-1')),
     budget(B.settled('attempt-1')),
-    { type: 'plan_ready', planDigest: PLAN_DIGEST },
     budget(B.refused('attempt-2')),
   ]);
   assert.equal(written.lines.length, lines.length);
@@ -1234,32 +1235,18 @@ test('version 2 budget events chain like any event and never move the position',
     assert.deepEqual(line, log(lines[i] ?? ''), String(i));
   });
   // Every prefix verifies; a budget event can be the anchor, and the
-  // position is the one the lifecycle events alone give.
-  const positions = [
-    'planning',
-    'planning',
-    'planning',
-    'awaiting_plan_approval',
-    'awaiting_plan_approval',
-  ];
+  // position never moves.
   for (let n = 1; n <= lines.length; n++) {
-    const state = stateText(RUN_ID, n - 1, hashes[n - 1] ?? '', {
-      state: positions[n - 1] ?? '',
-      round: 0,
-    });
+    const state = stateText(RUN_ID, n - 1, hashes[n - 1] ?? '', { state: 'planning', round: 0 });
     const v = verdict(lines.slice(0, n), state);
     assert.ok(v.ok, String(n));
     assert.equal(v.run.anchor.hash, hashes[n - 1]);
   }
-  const finalState = stateText(RUN_ID, 4, hashes[4] ?? '', {
-    state: 'awaiting_plan_approval',
-    round: 0,
-  });
+  const finalState = stateText(RUN_ID, 3, hashes[3] ?? '', { state: 'planning', round: 0 });
   assert.deepEqual(written.last.state, enc(finalState));
   const v = verdict(lines, finalState);
   assert.ok(v.ok);
   assert.deepEqual(v.run, written.last.run);
-  assert.equal(v.run.planDigest, PLAN_DIGEST);
   // A state claiming the budget event moved the run is refused.
   const paused = stateText(RUN_ID, 1, hashes[1] ?? '', { state: 'paused_for_human', round: 0 });
   assert.equal(reason(lines.slice(0, 2), paused), 'state_mismatch');
@@ -1282,9 +1269,13 @@ test('version 2 budget events chain like any event and never move the position',
 });
 
 test('outstanding reservations stay at a verified tail, with the ledger concurrency', () => {
+  // 0093: plan attempts in `planning`, the Claude invocation in `implementing`.
   const head = write([
     budget(B.reserved('attempt-1')),
     budget(B.reserved('attempt-2')),
+    { type: 'plan_ready', planDigest: PLAN_DIGEST },
+    { type: 'plan_approved', binding: BINDING },
+    { type: 'start_round' },
     budget(B.claudeReserved('claude-1')),
   ]);
   const v = verifyRunRecord(RUN_ID, concat(head.lines), head.last.state);
@@ -1309,11 +1300,11 @@ test('outstanding reservations stay at a verified tail, with the ledger concurre
   assert.ok(a.ok && b.ok);
   assert.deepEqual(budgetEvidenceFor(v.run), open);
   // Lifecycle events may follow while reservations are outstanding, and
-  // settlements may come in any order.
+  // settlements may come in any order and in any state.
   let last: Written = a;
   const lines = [...head.lines, a.line];
   const rest: RecordEvent[] = [
-    { type: 'plan_ready', planDigest: PLAN_DIGEST },
+    { type: 'implementation_finished' },
     budget(B.claudeSettled('claude-1')),
     budget(B.settled('attempt-1')),
   ];
@@ -1327,7 +1318,7 @@ test('outstanding reservations stay at a verified tail, with the ledger concurre
   const done = verifyRunRecord(RUN_ID, all, last.state);
   assert.ok(done.ok);
   assert.deepEqual(done.run, last.run);
-  assert.equal(done.run.position.state, 'awaiting_plan_approval');
+  assert.equal(done.run.position.state, 'verifying');
   const evidence = budgetEvidenceFor(done.run);
   assert.ok(evidence !== undefined);
   assert.deepEqual(openAiTotals(evidence.ledger), { outstanding: 0n, committed: 15_300n });
@@ -1482,17 +1473,273 @@ test('genesis options are validated like limits', () => {
   assert.throws(() => encodeGenesis(GENESIS, AT, { other: 1 } as object, V2), RangeError);
 });
 
-test('deferred boundary: no lifecycle gating of non-refusal budget events yet', () => {
-  // Lifecycle gating is a later slice: a reservation verifies in any state,
-  // a terminal one included, and leaves it unchanged.
-  const afterAbort = chain([S.genesis(), S.bare('abort'), W.reserved('attempt-1')], 2);
-  const cancelled = stateText(RUN_ID, 2, afterAbort.hashes[2] ?? '', {
-    state: 'cancelled',
-    round: 0,
+// ---------------------------------------------------------------------------
+// 0093: version 2 budget state matrix
+// ---------------------------------------------------------------------------
+
+const HIGH_GENESIS: RunGenesis = Object.freeze({ ...GENESIS, risk: 'high' });
+
+/** `write`, from a chosen genesis (always version 2). */
+function writeFrom(
+  genesis: RunGenesis,
+  events: readonly RecordEvent[],
+): { lines: Uint8Array[]; last: Written } {
+  const g = encodeGenesis(genesis, AT, undefined, V2);
+  assert.ok(g.ok);
+  let last: Written = g;
+  const lines = [g.line];
+  for (const event of events) {
+    const next = encodeNext(last.run, event, AT);
+    assert.ok(next.ok, event.type);
+    lines.push(next.line);
+    last = next;
+  }
+  return { lines, last };
+}
+
+/** Encoded lines back as chain steps, so a log can be re-chained by hand. */
+function stepsOf(lines: readonly Uint8Array[]): Step[] {
+  return lines.map((line) => {
+    const parsed = JSON.parse(new TextDecoder().decode(line)) as Step & { at: string };
+    return { type: parsed.type, payload: parsed.payload, at: parsed.at };
   });
-  assert.equal(verdict(afterAbort.lines, cancelled).ok, true);
-  const encoded = write([{ type: 'abort' }, budget(B.reserved('attempt-1'))]);
-  assert.equal(encoded.last.run.position.state, 'cancelled');
+}
+
+const M = {
+  planReserved: (id: string): BudgetRecord => B.reserved(id),
+  reviewReserved: (id: string): BudgetRecord =>
+    ({ ...B.reserved(id), callType: 'review' }) as BudgetRecord,
+  claudeReserved: (id: string): BudgetRecord => B.claudeReserved(id),
+  planRefused: (id: string): BudgetRecord => B.refused(id),
+  reviewRefused: (id: string): BudgetRecord =>
+    ({ ...B.refused(id), callType: 'review' }) as BudgetRecord,
+  claudeRefused: (id: string): BudgetRecord => ({
+    type: 'budget_refused',
+    provider: 'claude_code',
+    invocationId: id,
+    reason: 'budget_insufficient',
+    detail: 'claude_cap_invalid',
+    evidence: 'asserted',
+    inputs: null,
+  }),
+};
+
+const E = {
+  planReady: { type: 'plan_ready', planDigest: PLAN_DIGEST } as RecordEvent,
+  approved: { type: 'plan_approved', binding: BINDING } as RecordEvent,
+  start: { type: 'start_round' } as RecordEvent,
+  finished: { type: 'implementation_finished' } as RecordEvent,
+  verified: { type: 'verification_passed' } as RecordEvent,
+  changes: { type: 'changes_requested' } as RecordEvent,
+  passed: { type: 'review_passed' } as RecordEvent,
+  round: (round: number): RecordEvent => ({ type: 'round_approved', round }),
+};
+
+/** A normal-risk run reaching each named position. */
+const R0 = [E.planReady, E.approved, E.start];
+const R1 = [...R0, E.finished, E.verified, E.changes, E.start];
+const NORMAL_PATHS: readonly (readonly [string, readonly RecordEvent[]])[] = [
+  ['planning', []],
+  ['awaiting_plan_approval', [E.planReady]],
+  ['plan_approved', [E.planReady, E.approved]],
+  ['implementing', R0],
+  ['verifying', [...R0, E.finished]],
+  ['reviewing', [...R0, E.finished, E.verified]],
+  ['repairing', [...R0, E.finished, E.verified, E.changes]],
+  ['implementing', R1],
+  ['verifying', [...R1, E.finished]],
+  ['reviewing', [...R1, E.finished, E.verified]],
+  ['ready_for_review', [...R1, E.finished, E.verified, E.passed]],
+  ['paused_for_human', [budget(M.planRefused('p-0')), pause('budget_insufficient')]],
+  ['interrupted', [{ type: 'process_died' }]],
+  ['cancelled', [{ type: 'abort' }]],
+];
+
+/** Each gated kind: its records and the one state that may take them. */
+const KINDS = [
+  ['plan', M.planReserved, M.planRefused, [] as RecordEvent[]],
+  ['review', M.reviewReserved, M.reviewRefused, [...R0, E.finished, E.verified]],
+  ['claude_code', M.claudeReserved, M.claudeRefused, R0],
+] as const;
+
+test('state matrix: the constant names one state per call kind', () => {
+  assert.deepEqual(BUDGET_STATE_MATRIX, {
+    plan: 'planning',
+    review: 'reviewing',
+    claude_code: 'implementing',
+  });
+  assert.ok(Object.isFrozen(BUDGET_STATE_MATRIX));
+});
+
+test('state matrix: reservations and refusals only in their state, on append', () => {
+  for (const [kind, reserve, refuse] of KINDS) {
+    const allowed = BUDGET_STATE_MATRIX[kind];
+    for (const [state, path] of NORMAL_PATHS) {
+      const head = write(path);
+      assert.equal(head.last.run.position.state, state);
+      const name = `${kind} in ${state} r${String(head.last.run.position.round)}`;
+      for (const record of [reserve('x-1'), refuse('x-1')]) {
+        const next = encodeNext(head.last.run, budget(record), AT);
+        if (state === allowed) {
+          assert.ok(next.ok, `${name} ${record.type}`);
+          const v = verifyRunRecord(RUN_ID, concat([...head.lines, next.line]), next.state);
+          assert.ok(v.ok, `${name} ${record.type} replay`);
+          assert.deepEqual(v.run, next.run);
+          if (record.type === 'budget_refused') {
+            // Pairing still holds: the matching pause follows.
+            const paused = encodeNext(next.run, pause('budget_insufficient'), AT);
+            assert.ok(paused.ok, name);
+            assert.equal(paused.run.position.state, 'paused_for_human');
+          }
+        } else {
+          assert.deepEqual(next, refusedWith('budget_inconsistent'), `${name} ${record.type}`);
+        }
+      }
+      // A refused append records nothing.
+      assert.deepEqual(budgetEvidenceFor(head.last.run), budgetEvidenceFor(write(path).last.run));
+    }
+  }
+});
+
+test('state matrix: approval boundaries, risk normal and high', () => {
+  // Normal risk: no Claude call before the round starts, none while repairing.
+  for (const path of [[E.planReady], [E.planReady, E.approved], R1.slice(0, -1)]) {
+    const before = write(path);
+    assert.deepEqual(
+      encodeNext(before.last.run, budget(M.claudeReserved('c-1')), AT),
+      refusedWith('budget_inconsistent'),
+    );
+    // Starting the round (repair round included) is what grants it.
+    const started = encodeNext(before.last.run, E.start, AT);
+    if (started.ok) {
+      assert.equal(started.run.position.state, 'implementing');
+      assert.equal(encodeNext(started.run, budget(M.claudeReserved('c-1')), AT).ok, true);
+    }
+  }
+  // No plan call once the plan is ready, and none awaiting approval.
+  const ready = write([E.planReady]);
+  assert.deepEqual(
+    encodeNext(ready.last.run, budget(M.planReserved('a-1')), AT),
+    refusedWith('budget_inconsistent'),
+  );
+  // High risk: awaiting_round_approval refuses Claude until round_approved,
+  // for round 0 and for an approved repair round.
+  const highR0 = [E.planReady, E.approved, E.start];
+  const highR1 = [...highR0, E.round(0), E.finished, E.verified, E.changes];
+  for (const [path, round] of [
+    [highR0, 0],
+    [highR1, 1],
+  ] as const) {
+    const waiting = writeFrom(HIGH_GENESIS, path);
+    assert.equal(waiting.last.run.position.state, 'awaiting_round_approval');
+    assert.equal(waiting.last.run.position.round, round);
+    for (const record of [M.claudeReserved('c-1'), M.claudeRefused('c-1')]) {
+      assert.deepEqual(
+        encodeNext(waiting.last.run, budget(record), AT),
+        refusedWith('budget_inconsistent'),
+        `round ${String(round)} ${record.type}`,
+      );
+    }
+    const approved = encodeNext(waiting.last.run, E.round(round), AT);
+    assert.ok(approved.ok);
+    assert.equal(approved.run.position.state, 'implementing');
+    const reserved = encodeNext(approved.run, budget(M.claudeReserved('c-1')), AT);
+    assert.ok(reserved.ok, `round ${String(round)}`);
+    const all = concat([...waiting.lines, approved.line, reserved.line]);
+    const v = verifyRunRecord(RUN_ID, all, reserved.state);
+    assert.ok(v.ok);
+    assert.deepEqual(v.run, reserved.run);
+  }
+});
+
+test('state matrix: re-chained wrong-state logs are budget_inconsistent on replay', () => {
+  const expected = { ok: false, code: 'run_record_inconsistent', reason: 'budget_inconsistent' };
+  for (const [kind, reserve, refuse, home] of KINDS) {
+    const allowed = BUDGET_STATE_MATRIX[kind];
+    for (const record of [reserve('x-1'), refuse('x-1')]) {
+      // The record's bytes as the encoder wrote them in its own state.
+      const source = write(home);
+      const one = encodeNext(source.last.run, budget(record), AT);
+      assert.ok(one.ok, kind);
+      const [recordStep] = stepsOf([one.line]);
+      assert.ok(recordStep !== undefined);
+      for (const [state, path] of NORMAL_PATHS) {
+        // Every seq and prev_hash is right, so only replay can refuse.
+        const steps: Step[] = [...stepsOf(write(path).lines), recordStep];
+        const name = `${kind} ${record.type} in ${state}`;
+        if (state === allowed) {
+          assert.equal(reason(chain(steps, 2).lines, undefined), 'missing_state', name);
+        } else {
+          assert.deepEqual(verdict(chain(steps, 2).lines, undefined), expected, name);
+        }
+      }
+      // High-risk awaiting_round_approval, before the approval event.
+      const waiting = writeFrom(HIGH_GENESIS, [E.planReady, E.approved, E.start]);
+      const steps = [...stepsOf(waiting.lines), recordStep];
+      assert.deepEqual(verdict(chain(steps, 2).lines, undefined), expected, `${kind} high`);
+    }
+  }
+});
+
+test('state matrix: an outstanding attempt still settles after interruption', () => {
+  const cases: [string, RecordEvent[], RecordEvent][] = [
+    [
+      'openai interrupted',
+      [budget(M.planReserved('a-1')), { type: 'process_died' }],
+      budget(B.settled('a-1')),
+    ],
+    [
+      'openai cancelled after interruption',
+      [budget(M.planReserved('a-1')), { type: 'process_died' }, { type: 'abort' }],
+      budget(B.missing('a-1')),
+    ],
+    [
+      'openai paused',
+      [budget(M.planReserved('a-1')), budget(M.planRefused('a-2')), pause('budget_insufficient')],
+      budget(B.settled('a-1')),
+    ],
+    [
+      'claude interrupted',
+      [...R0, budget(M.claudeReserved('c-1')), { type: 'process_died' }],
+      budget(B.claudeSettled('c-1')),
+    ],
+    [
+      'claude review moved on',
+      [...R0, budget(M.claudeReserved('c-1')), E.finished, E.verified],
+      budget(B.claudeSettled('c-1')),
+    ],
+  ];
+  for (const [name, events, settle] of cases) {
+    const head = write(events);
+    const ended = head.last.run.position.state;
+    // A new plan reservation is refused there, but the settlement is not.
+    assert.deepEqual(
+      encodeNext(head.last.run, budget(M.planReserved('a-9')), AT),
+      refusedWith('budget_inconsistent'),
+      name,
+    );
+    const settled = encodeNext(head.last.run, settle, AT);
+    assert.ok(settled.ok, name);
+    assert.equal(settled.run.position.state, ended, name);
+    const v = verifyRunRecord(RUN_ID, concat([...head.lines, settled.line]), settled.state);
+    assert.ok(v.ok, name);
+    assert.deepEqual(v.run, settled.run);
+    const evidence = budgetEvidenceFor(v.run);
+    assert.ok(evidence !== undefined);
+    assert.equal(openAiTotals(evidence.ledger).outstanding, 0n, name);
+    assert.equal(claudeTotals(evidence.ledger).outstanding, 0n, name);
+  }
+});
+
+test('state matrix: provider id namespaces stay separate across states', () => {
+  // The same id as an OpenAI attempt and a Claude invocation, each in its state.
+  const run = write([budget(M.planReserved('same-1')), ...R0, budget(M.claudeReserved('same-1'))]);
+  const v = verifyRunRecord(RUN_ID, concat(run.lines), run.last.state);
+  assert.ok(v.ok);
+  const evidence = budgetEvidenceFor(v.run);
+  assert.ok(evidence !== undefined);
+  assert.deepEqual(openAiTotals(evidence.ledger), { outstanding: 10_000n, committed: 0n });
+  assert.equal(claudeTotals(evidence.ledger).outstanding, 2_000_000n);
 });
 
 // ---------------------------------------------------------------------------
@@ -1523,10 +1770,9 @@ const unpricedWire = (id: string): Step => ({
   },
 });
 const pauseWire = (why: string): Step => ({ type: 'budget_paused', payload: { reason: why } });
-const pause = (why: 'budget_insufficient' | 'cost_not_estimable'): RecordEvent => ({
-  type: 'budget_paused',
-  reason: why,
-});
+function pause(why: 'budget_insufficient' | 'cost_not_estimable'): RecordEvent {
+  return { type: 'budget_paused', reason: why };
+}
 
 test('pairing: each refusal reason pairs with its pause, in replay and on append', () => {
   const cases: [BudgetRecord, Step, 'budget_insufficient' | 'cost_not_estimable'][] = [
@@ -1550,14 +1796,12 @@ test('pairing: each refusal reason pairs with its pause, in replay and on append
 });
 
 test('pairing: a log may end at the refusal; only the matching pause may follow', () => {
-  const head = write([{ type: 'plan_ready', planDigest: PLAN_DIGEST }, budget(B.refused('a-2'))]);
+  // 0093: a plan refusal is taken in `planning` (the state matrix).
+  const head = write([budget(B.refused('a-2'))]);
   // The refusal does not move the position.
-  assert.equal(head.last.run.position.state, 'awaiting_plan_approval');
-  const { lines, hashes } = chain([S.genesis(), S.planReady(), W.refused('a-2')], 2);
-  const tailState = stateText(RUN_ID, 2, hashes[2] ?? '', {
-    state: 'awaiting_plan_approval',
-    round: 0,
-  });
+  assert.equal(head.last.run.position.state, 'planning');
+  const { lines, hashes } = chain([S.genesis(), W.refused('a-2')], 2);
+  const tailState = stateText(RUN_ID, 1, hashes[1] ?? '', { state: 'planning', round: 0 });
   assert.deepEqual(head.last.state, enc(tailState));
   // Reread the tail from bytes, then append from the reread run.
   const reread = verifyRunRecord(RUN_ID, concat(head.lines), head.last.state);
@@ -1566,6 +1810,7 @@ test('pairing: a log may end at the refusal; only the matching pause may follow'
   assert.deepEqual(verdict(lines, tailState), reread);
   const refusals: [RecordEvent, string][] = [
     [pause('cost_not_estimable'), 'budget_inconsistent'],
+    [{ type: 'plan_ready', planDigest: PLAN_DIGEST }, 'budget_inconsistent'],
     [{ type: 'plan_approved', binding: BINDING }, 'budget_inconsistent'],
     [{ type: 'abort' }, 'budget_inconsistent'],
     [{ type: 'process_died' }, 'budget_inconsistent'],
