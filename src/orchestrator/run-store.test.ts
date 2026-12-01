@@ -2057,8 +2057,41 @@ const claudeSettled = (invocationId: string): BudgetAppendEvent => ({
 });
 
 const INVOCATION = 'inv-1';
-const RESERVE = claudeReserved(INVOCATION);
-const SETTLE = claudeSettled(INVOCATION);
+const RESERVE: BudgetAppendEvent = {
+  type: 'budget',
+  record: {
+    type: 'budget_reserved',
+    provider: 'openai',
+    attemptId: INVOCATION,
+    callType: 'plan',
+    inputs: {
+      model: 'gpt-test',
+      clock: AT[1],
+      priceTakenAt: AT[0],
+      rates: { input: 2_000_000n, cachedInput: 500_000n, output: 8_000_000n },
+      bytesPerToken: 4,
+      maxPriceAgeSeconds: 86_400,
+      inputBytes: 4_000,
+      maxInputBytes: 100_000,
+      maxOutputTokens: 1_000,
+      allowance: 1_000_000n,
+    },
+    estimatedInputTokens: 1_000,
+    reserved: 10_000n,
+  },
+};
+const SETTLE: BudgetAppendEvent = {
+  type: 'budget',
+  record: {
+    type: 'budget_settled',
+    provider: 'openai',
+    attemptId: INVOCATION,
+    usageStatus: 'missing',
+    reportedUsage: null,
+    committed: 10_000n,
+    exceededEstimate: false,
+  },
+};
 
 /** A version 2 run holding only its genesis event, written with the real adapter. */
 function v2Run(t: TestContext): string {
@@ -2380,7 +2413,7 @@ test('the generic append and the approval route never record a budget event', (t
   }
 
   // On a version 2 run, approval still records `plan_approved`, and a budget
-  // event may follow it without changing the position or the binding.
+  // event in the implementing state preserves the position and binding.
   const root = v2Run(t);
   const lock = lockFor(openStore(root));
   const ready = published(publish(lock)).run;
@@ -2393,13 +2426,17 @@ test('the generic append and the approval route never record a budget event', (t
   assert.ok(approved.ok, JSON.stringify(approved));
   assert.equal(approved.value.run.position.state, 'plan_approved');
   assert.equal(eventSchemaVersionFor(approved.value.run), 2);
-  const budgeted = appended(appendBudgetEvent(lock, approved.value.run, RESERVE, AT[2]));
-  assert.equal(budgeted.run.eventCount, 4);
-  assert.deepEqual(budgeted.run.position, approved.value.run.position);
+  value(appendEvent(lock, RUN_ID, { type: 'start_round' }, AT[2]));
+  const implementing = value(readRunForDecision(lock, RUN_ID));
+  const budgeted = appended(
+    appendBudgetEvent(lock, implementing, claudeReserved(INVOCATION), AT[2]),
+  );
+  assert.equal(budgeted.run.eventCount, 5);
+  assert.deepEqual(budgeted.run.position, implementing.position);
   assert.deepEqual(budgeted.run.binding, approved.value.run.binding);
   assert.deepEqual(
     logLines(root).map((line) => line.type),
-    ['run_created', 'plan_ready', 'plan_approved', 'budget_reserved'],
+    ['run_created', 'plan_ready', 'plan_approved', 'start_round', 'budget_reserved'],
   );
 });
 

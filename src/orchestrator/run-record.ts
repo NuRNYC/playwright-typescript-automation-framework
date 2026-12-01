@@ -56,9 +56,16 @@
  *   are `budget_inconsistent`. Replay and `encodeNext` use the same checks.
  *   Version 1 is unchanged: no budget events, and `budget_paused` stands
  *   alone.
- * - Not enforced here (later slices): which lifecycle states may take a
- *   budget event, settlement of outstanding attempts, and any store or
- *   command path that creates a version 2 run.
+ * - State matrix (version 2 only, `BUDGET_STATE_MATRIX`): a reservation or
+ *   refusal is accepted only in the one lifecycle state its call belongs to:
+ *   an OpenAI `plan` call in `planning`, an OpenAI `review` call in
+ *   `reviewing`, and a Claude Code invocation in `implementing` (any round,
+ *   so approved repair rounds included). Any other state is
+ *   `budget_inconsistent`, in replay and on append alike. Settlement is
+ *   state-agnostic: an outstanding attempt may settle in any state, after an
+ *   interruption or a pause included, so its charge is never lost.
+ * - Not enforced here (later slices): forcing settlement of outstanding
+ *   attempts, and any store or command path that creates a version 2 run.
  *
  * `verifyRunRecord` checks, in order: sizes; the log's genesis, framing,
  * UTF-8 and line limits; each line's strict parse and canonical form; the
@@ -99,6 +106,7 @@ import {
   type PauseReason,
   type RunEvent,
   type RunPosition,
+  type RunState,
 } from './lifecycle.ts';
 import { parsePlanJson } from './plan-json.ts';
 import { MAX_TASK_ID_LENGTH, RISKS, type Risk } from './task-note.ts';
@@ -298,6 +306,17 @@ const BARE_TYPES: ReadonlySet<string> = new Set([
   'process_died',
   'abort',
 ]);
+
+/**
+ * Version 2: the lifecycle state in which each kind of call may be reserved
+ * or refused. Keys are the OpenAI call types and the Claude Code provider.
+ * Settlements are not gated.
+ */
+export const BUDGET_STATE_MATRIX = Object.freeze({
+  plan: 'planning',
+  review: 'reviewing',
+  claude_code: 'implementing',
+} as const satisfies Readonly<Record<string, RunState>>);
 
 /** Runs created by this module; the encoder accepts only these. */
 const ISSUED = new WeakSet<VerifiedRun>();
@@ -676,7 +695,7 @@ function applyBudget(
     }
     throw error;
   }
-  if (!step.ok) {
+  if (!step.ok || !budgetStateAllows(run.position.state, step.record)) {
     return 'budget_inconsistent';
   }
   let owed: PauseReason | undefined;
@@ -690,6 +709,18 @@ function applyBudget(
   run.budgetRecords.push(step.record);
   run.pendingPause = owed;
   return undefined;
+}
+
+/**
+ * The version 2 state matrix: a reservation or refusal only in its call's
+ * state (`BUDGET_STATE_MATRIX`); a settlement in any state.
+ */
+function budgetStateAllows(state: RunState, record: BudgetRecord): boolean {
+  if (record.type === 'budget_settled') {
+    return true;
+  }
+  const kind = record.provider === 'openai' ? record.callType : record.provider;
+  return BUDGET_STATE_MATRIX[kind] === state;
 }
 
 /**
