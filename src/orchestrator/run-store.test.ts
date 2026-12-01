@@ -29,24 +29,36 @@ import { basename, join } from 'node:path';
 
 import {
   RUN_RECORD_REASONS,
+  budgetEvidenceFor,
+  eventSchemaVersionFor,
   recordedRunFor,
   type RunGenesis,
   type VerifiedRun,
 } from './run-record.ts';
 import {
+  BUDGET_APPEND_CODES,
   PLAN_FILE_REASONS,
   PLAN_PUBLISH_CODES,
   STORE_CODES,
   STORE_REASONS,
   acquireTaskLock,
+  appendBudgetEvent,
   appendEvent,
   createRun,
+  inspectTaskRuns,
+  listTaskRuns,
   nodeRunStoreFs,
   openRunStore,
   publishPlan,
   readRunDiagnostic,
   readRunForDecision,
+  recordPlanApproval,
   releaseTaskLock,
+  type ApprovalRecordResult,
+  type BudgetAppendEvent,
+  type BudgetAppendRecord,
+  type BudgetAppendResult,
+  type CreateRunOptions,
   type PlanPublication,
   type PlanPublishResult,
   type RunStore,
@@ -290,7 +302,9 @@ function recorder(): { fs: RunStoreFs; log: string[] } {
   return { fs, log };
 }
 
-function code(result: StoreResult<unknown> | PlanPublishResult): string {
+function code(
+  result: StoreResult<unknown> | PlanPublishResult | BudgetAppendResult | ApprovalRecordResult,
+): string {
   assert.equal(result.ok, false);
   return result.ok ? '' : 'reason' in result ? `${result.code}/${result.reason}` : result.code;
 }
@@ -1978,4 +1992,736 @@ test('publication refusals carry fixed codes only', (t) => {
     assert.ok(Object.isFrozen(list));
   }
   assert.ok(STORE_REASONS.includes('plan_file_changed'));
+});
+
+// ---------------------------------------------------------------------------
+// 0087: offline run-store opt-in for event schema version 2
+// ---------------------------------------------------------------------------
+
+const V2: CreateRunOptions = Object.freeze({ eventSchemaVersion: 2 });
+/** `L0` with only the envelope version changed: the genesis payload is the same. */
+const L0_V2 = L0.replace('"event_schema_version":1', '"event_schema_version":2');
+/** The hash of `L0`, as `L1` records it in `prev_hash`. */
+const H0 = 'fb7dbd5322ae4ed147cc61566acb6a8b6925b92e877e5eeac7304c7573446a67';
+const VERIFIED_RUN_KEYS = [
+  'anchor',
+  'binding',
+  'eventCount',
+  'genesis',
+  'largestLineBytes',
+  'logBytes',
+  'planDigest',
+  'position',
+  'replayedRoundApprovals',
+];
+const INSPECTION_KEYS = [
+  'approved',
+  'eventCount',
+  'maxRepairRounds',
+  'planDigest',
+  'risk',
+  'round',
+  'runId',
+  'state',
+  'taskId',
+];
+
+/** The canonical genesis `state.json` text, written out by hand. */
+const genesisState = (hash: string): string =>
+  `{"anchor":{"hash":"${hash}","seq":0},"position":{"max_repair_rounds":2,"risk":"normal","round":0,"state":"planning"},"run_id":"${RUN_ID}","state_schema_version":1}`;
+
+/** A Claude Code reservation the empty ledger accepts (run-record.test.ts). */
+const claudeReserved = (invocationId: string): BudgetAppendEvent => ({
+  type: 'budget',
+  record: {
+    type: 'budget_reserved',
+    provider: 'claude_code',
+    invocationId,
+    inputs: { cap: 2_000_000n, allowance: 10_000_000n },
+    reserved: 2_000_000n,
+  },
+});
+
+/** The settlement of `claudeReserved(invocationId)`. */
+const claudeSettled = (invocationId: string): BudgetAppendEvent => ({
+  type: 'budget',
+  record: {
+    type: 'budget_settled',
+    provider: 'claude_code',
+    invocationId,
+    reportedStatus: 'reported',
+    reportedCost: 1_500_000n,
+    debited: 2_000_000n,
+    reportedExceedsCap: false,
+  },
+});
+
+const INVOCATION = 'inv-1';
+const RESERVE = claudeReserved(INVOCATION);
+const SETTLE = claudeSettled(INVOCATION);
+
+/** A version 2 run holding only its genesis event, written with the real adapter. */
+function v2Run(t: TestContext): string {
+  const root = tempRoot(t);
+  const lock = lockFor(openStore(root));
+  value(createRun(lock, GENESIS, AT[0], V2));
+  value(releaseTaskLock(lock));
+  return root;
+}
+
+function appended(result: BudgetAppendResult): BudgetAppendRecord {
+  assert.ok(result.ok, JSON.stringify(result));
+  return result.value;
+}
+
+/** An adapter that counts every call. */
+function counter(): { fs: RunStoreFs; calls: () => number; reset: () => void } {
+  let calls = 0;
+  const fs = wrap(nodeRunStoreFs, (_name, _args, call) => {
+    calls++;
+    return call();
+  });
+  return {
+    fs,
+    calls: () => calls,
+    reset: () => {
+      calls = 0;
+    },
+  };
+}
+
+interface LoggedEvent {
+  readonly seq: number;
+  readonly type: string;
+  readonly event_schema_version: number;
+  readonly prev_hash: string;
+}
+
+/** The run's log lines, parsed without the store. */
+function logLines(root: string): LoggedEvent[] {
+  return readFileSync(eventsPath(root), 'utf8')
+    .trim()
+    .split('\n')
+    .map((line) => JSON.parse(line) as LoggedEvent);
+}
+
+test('createRun keeps the version 1 bytes when options are omitted, empty or version 1', (t) => {
+  assert.equal(sha(L0), H0);
+  const choices: (CreateRunOptions | undefined)[] = [undefined, {}, { eventSchemaVersion: 1 }];
+  for (const options of choices) {
+    const label = options === undefined ? 'omitted' : JSON.stringify(options);
+    const root = tempRoot(t);
+    const lock = lockFor(openStore(root));
+    const created = value(createRun(lock, GENESIS, AT[0], options));
+    assert.equal(readFileSync(eventsPath(root), 'utf8'), `${L0}\n`, label);
+    assert.equal(readFileSync(statePath(root), 'utf8'), genesisState(H0), label);
+    assert.equal(created.anchor.hash, H0, label);
+    assert.equal(eventSchemaVersionFor(created), 1, label);
+    assert.equal(budgetEvidenceFor(created), undefined, label);
+    const reread = value(readRunForDecision(lock, RUN_ID));
+    assert.deepEqual(reread, created, label);
+    assert.equal(eventSchemaVersionFor(reread), 1, label);
+    value(releaseTaskLock(lock));
+  }
+  // The three-event v1 fixture is unchanged.
+  const root = tempRoot(t);
+  createFixture(lockFor(openStore(root)));
+  assert.equal(sha(readFileSync(eventsPath(root))), EVENTS_SHA256);
+  assert.equal(sha(readFileSync(statePath(root))), STATE_SHA256);
+});
+
+test('createRun with version 2 writes the version 2 genesis and keeps the read shapes', (t) => {
+  const h0v2 = sha(L0_V2);
+  assert.notEqual(h0v2, H0);
+  const root = tempRoot(t);
+  const store = openStore(root);
+  const lock = lockFor(store);
+  const created = value(createRun(lock, GENESIS, AT[0], V2));
+  assert.equal(readFileSync(eventsPath(root), 'utf8'), `${L0_V2}\n`);
+  assert.equal(readFileSync(statePath(root), 'utf8'), genesisState(h0v2));
+  assert.equal(created.anchor.hash, h0v2);
+  assert.equal(eventSchemaVersionFor(created), 2);
+  assert.deepEqual(budgetEvidenceFor(created)?.records, []);
+  assert.deepEqual(Object.keys(created).sort(), VERIFIED_RUN_KEYS);
+  assert.equal(mode(runDir(root)), 0o700);
+  assert.equal(mode(eventsPath(root)), 0o600);
+  assert.equal(mode(statePath(root)), 0o600);
+  assert.equal(existsSync(tempPath(root)), false);
+  const reread = value(readRunForDecision(lock, RUN_ID));
+  assert.deepEqual(reread, created);
+  assert.equal(eventSchemaVersionFor(reread), 2);
+  assert.deepEqual(value(readRunDiagnostic(store, TASK, RUN_ID)), {
+    taskId: TASK,
+    runId: RUN_ID,
+    state: 'planning',
+    round: 0,
+    eventCount: 1,
+    planDigest: undefined,
+    approved: false,
+  });
+  // An existing run is refused whatever the version.
+  const before = snapshot(root);
+  assert.equal(code(createRun(lock, GENESIS, AT[0], V2)), 'run_exists');
+  assert.equal(code(createRun(lock, GENESIS, AT[0])), 'run_exists');
+  assert.deepEqual(snapshot(root), before);
+});
+
+test('invalid createRun options are refused before any file-system call', (t) => {
+  const root = tempRoot(t);
+  const counted = counter();
+  const lock = lockFor(openStore(root, counted.fs));
+  let getterReads = 0;
+  const getter = {};
+  Object.defineProperty(getter, 'eventSchemaVersion', {
+    enumerable: true,
+    get: () => {
+      getterReads++;
+      return 2;
+    },
+  });
+  const invalid: unknown[] = [
+    null,
+    2,
+    'v2',
+    [],
+    [2],
+    { eventSchemaVersion: 0 },
+    { eventSchemaVersion: 3 },
+    { eventSchemaVersion: '2' },
+    { eventSchemaVersion: 2n },
+    { eventSchemaVersion: undefined },
+    { eventSchemaVersion: null },
+    { eventSchemaVersion: 2, extra: 1 },
+    { other: 1 },
+    JSON.parse('{"__proto__": 2}'),
+    { [Symbol('version')]: 2 },
+    // An inherited option is refused, not silently ignored.
+    Object.create({ eventSchemaVersion: 2 }),
+    getter,
+  ];
+  counted.reset();
+  for (const [i, options] of invalid.entries()) {
+    assert.equal(
+      code(createRun(lock, GENESIS, AT[0], options as CreateRunOptions)),
+      'options_invalid',
+      `case ${i}`,
+    );
+  }
+  // Options are checked first, even before the ids.
+  assert.equal(
+    code(createRun(lock, { ...GENESIS, runId: 'run-1' }, AT[0], 3 as never)),
+    'options_invalid',
+  );
+  assert.equal(counted.calls(), 0);
+  assert.equal(getterReads, 0);
+  assert.equal(existsSync(runDir(root)), false);
+});
+
+test('a budget event is appended to a version 2 run only against its basis', (t) => {
+  const root = v2Run(t);
+  const lock = lockFor(openStore(root));
+  const basis = value(readRunForDecision(lock, RUN_ID));
+  const first = appended(appendBudgetEvent(lock, basis, RESERVE, AT[1]));
+  assert.equal(first.kind, 'recorded');
+  assert.ok(Object.isFrozen(first));
+  assert.equal(first.run.eventCount, 2);
+  assert.equal(first.run.position.state, 'planning');
+  const reread = value(readRunForDecision(lock, RUN_ID));
+  assert.deepEqual(reread, first.run);
+  assert.equal(eventSchemaVersionFor(reread), 2);
+  const kinds = budgetEvidenceFor(reread)?.records.map((record) => record.type);
+  assert.deepEqual(kinds, ['budget_reserved']);
+  const lines = logLines(root);
+  const shape = lines.map((line) => [line.seq, line.type, line.event_schema_version]);
+  assert.deepEqual(shape, [
+    [0, 'run_created', 2],
+    [1, 'budget_reserved', 2],
+  ]);
+  assert.equal(lines[1]?.prev_hash, sha(L0_V2));
+  const secondLine = readFileSync(eventsPath(root), 'utf8').split('\n')[1] ?? '';
+  assert.equal(sha(secondLine), first.run.anchor.hash);
+  assert.equal(existsSync(tempPath(root)), false);
+
+  // A stale basis is refused and changes nothing, so a retry never records twice.
+  const before = snapshot(root);
+  assert.equal(code(appendBudgetEvent(lock, basis, RESERVE, AT[1])), 'anchor_moved');
+  assert.equal(code(appendBudgetEvent(lock, basis, SETTLE, AT[2])), 'anchor_moved');
+  assert.deepEqual(snapshot(root), before);
+
+  // The current basis settles the reservation.
+  const second = appended(appendBudgetEvent(lock, reread, SETTLE, AT[2]));
+  assert.equal(second.run.eventCount, 3);
+  const settled = value(readRunForDecision(lock, RUN_ID));
+  const settledKinds = budgetEvidenceFor(settled)?.records.map((record) => record.type);
+  assert.deepEqual(settledKinds, ['budget_reserved', 'budget_settled']);
+  value(releaseTaskLock(lock));
+});
+
+test('a budget append is refused on version 1 and for bad input, without a write', (t) => {
+  // A version 1 run: refused after the decision read, before any write.
+  const v1 = genesisRun(t);
+  const rec1 = recorder();
+  const lock1 = lockFor(openStore(v1, rec1.fs));
+  const basis1 = value(readRunForDecision(lock1, RUN_ID));
+  const before1 = snapshot(v1);
+  rec1.log.length = 0;
+  assert.equal(code(appendBudgetEvent(lock1, basis1, RESERVE, AT[1])), 'version_mismatch');
+  assert.deepEqual(rec1.log, []);
+  assert.deepEqual(snapshot(v1), before1);
+  value(releaseTaskLock(lock1));
+
+  // A version 2 run: the encoder's refusals, before any write.
+  const v2 = v2Run(t);
+  const rec2 = recorder();
+  const lock2 = lockFor(openStore(v2, rec2.fs));
+  const basis2 = value(readRunForDecision(lock2, RUN_ID));
+  const before2 = snapshot(v2);
+  rec2.log.length = 0;
+  // The ledger refuses a settlement with no reservation.
+  assert.equal(
+    code(appendBudgetEvent(lock2, basis2, claudeSettled('inv-9'), AT[1])),
+    'encode_refused/budget_inconsistent',
+  );
+  assert.equal(
+    code(appendBudgetEvent(lock2, basis2, RESERVE, 'bad')),
+    'encode_refused/bad_timestamp',
+  );
+  assert.equal(
+    code(appendBudgetEvent(lock2, basis2, { ...RESERVE, extra: 1 } as never, AT[1])),
+    'encode_refused/bad_event',
+  );
+  assert.deepEqual(rec2.log, []);
+  assert.deepEqual(snapshot(v2), before2);
+  value(releaseTaskLock(lock2));
+
+  // Bad events, bases and tasks touch no file at all.
+  const counted = counter();
+  const lock3 = lockFor(openStore(v2, counted.fs));
+  counted.reset();
+  const record = RESERVE.record;
+  for (const event of [
+    null,
+    {},
+    'budget',
+    { type: 'budget_reserved', record },
+    { type: 'plan_approved', binding: BINDING },
+  ]) {
+    assert.equal(
+      code(appendBudgetEvent(lock3, basis2, event as never, AT[1])),
+      'encode_refused/bad_event',
+    );
+  }
+  for (const basis of [
+    undefined,
+    { genesis: { runId: 'run-1', taskId: TASK }, anchor: { seq: 0, hash: '0' }, eventCount: 1 },
+    { genesis: { runId: RUN_ID, taskId: TASK }, anchor: { seq: 0, hash: '0' } },
+  ]) {
+    assert.equal(code(appendBudgetEvent(lock3, basis as never, RESERVE, AT[1])), 'invalid_id');
+  }
+  const otherTask = { genesis: { runId: RUN_ID, taskId: 'other-task' }, anchor: basis2.anchor };
+  assert.equal(
+    code(
+      appendBudgetEvent(
+        lock3,
+        { ...otherTask, eventCount: 1 } as never,
+        claudeReserved('i'),
+        AT[1],
+      ),
+    ),
+    'task_mismatch',
+  );
+  assert.equal(counted.calls(), 0);
+  assert.deepEqual(snapshot(v2), before2);
+});
+
+test('the generic append and the approval route never record a budget event', (t) => {
+  for (const make of [genesisRun, v2Run]) {
+    const root = make(t);
+    const counted = counter();
+    const lock = lockFor(openStore(root, counted.fs));
+    const before = snapshot(root);
+    const record = RESERVE.record;
+    const required = 'budget_append_required';
+    counted.reset();
+    for (const event of [
+      RESERVE,
+      { type: 'budget_reserved', record },
+      { type: 'budget_settled', record },
+      { type: 'budget_refused', record },
+    ]) {
+      assert.equal(code(appendEvent(lock, RUN_ID, event as never, AT[1])), required);
+    }
+    // The type is read once: a getter cannot show one type to the check and
+    // another to the encoder.
+    let reads = 0;
+    const shifty = { record } as Record<string, unknown>;
+    Object.defineProperty(shifty, 'type', {
+      enumerable: true,
+      get: () => (++reads === 1 ? 'budget' : 'abort'),
+    });
+    assert.equal(code(appendEvent(lock, RUN_ID, shifty as never, AT[1])), required);
+    assert.equal(reads, 1);
+    assert.equal(counted.calls(), 0);
+    // The approval route accepts only `plan_approved`.
+    const basis = value(readRunForDecision(lock, RUN_ID));
+    for (const event of [
+      RESERVE,
+      { type: 'budget_reserved', record },
+      { type: 'plan_approved', binding: BINDING, record },
+    ]) {
+      assert.equal(
+        code(recordPlanApproval(lock, basis, event as never, AT[1])),
+        'encode_refused/bad_event',
+      );
+    }
+    assert.deepEqual(snapshot(root), before);
+    value(releaseTaskLock(lock));
+    assert.equal(eventCount(root), 1);
+  }
+
+  // On a version 2 run, approval still records `plan_approved`, and a budget
+  // event may follow it without changing the position or the binding.
+  const root = v2Run(t);
+  const lock = lockFor(openStore(root));
+  const ready = published(publish(lock)).run;
+  const approved = recordPlanApproval(
+    lock,
+    ready,
+    { type: 'plan_approved', binding: BINDING },
+    AT[2],
+  );
+  assert.ok(approved.ok, JSON.stringify(approved));
+  assert.equal(approved.value.run.position.state, 'plan_approved');
+  assert.equal(eventSchemaVersionFor(approved.value.run), 2);
+  const budgeted = appended(appendBudgetEvent(lock, approved.value.run, RESERVE, AT[2]));
+  assert.equal(budgeted.run.eventCount, 4);
+  assert.deepEqual(budgeted.run.position, approved.value.run.position);
+  assert.deepEqual(budgeted.run.binding, approved.value.run.binding);
+  assert.deepEqual(
+    logLines(root).map((line) => line.type),
+    ['run_created', 'plan_ready', 'plan_approved', 'budget_reserved'],
+  );
+});
+
+test('budget append failures are classified from a fresh locked read', (t) => {
+  // The bytes of a clean append, for comparison.
+  const clean = v2Run(t);
+  const cleanLock = lockFor(openStore(clean));
+  const cleanRun = appended(
+    appendBudgetEvent(cleanLock, value(readRunForDecision(cleanLock, RUN_ID)), RESERVE, AT[1]),
+  ).run;
+  value(releaseTaskLock(cleanLock));
+  const cleanEvents = readFileSync(eventsPath(clean));
+  const cleanState = readFileSync(statePath(clean));
+
+  const inconsistentTail = 'run_record_inconsistent/anchor_mismatch';
+  const cases: [keyof RunStoreFs, string, number, string, string][] = [
+    // Before any byte of the line: the exact original anchor still verifies.
+    ['openAppend', 'events.jsonl', 1, 'not_recorded', 'recorded'],
+    ['write', 'events.jsonl', 1, 'not_recorded', 'recorded'],
+    // The line is written but the state is not: inconsistent, kept, refused.
+    ['fsync', 'events.jsonl', 1, inconsistentTail, inconsistentTail],
+    ['openNew', 'state.json.tmp', 1, inconsistentTail, inconsistentTail],
+    ['write', 'state.json.tmp', 1, inconsistentTail, inconsistentTail],
+    ['rename', 'state.json.tmp', 1, inconsistentTail, inconsistentTail],
+    // After the state rename: recorded, the final sync unconfirmed.
+    ['fsync', RUN_ID, 1, 'recorded_sync_unconfirmed', 'anchor_moved'],
+  ];
+  for (const [method, file, nth, expected, retry] of cases) {
+    const label = `${method} ${file} ${nth}`;
+    const root = v2Run(t);
+    const lock = lockFor(openStore(root, failOn(method, file, nth)));
+    const basis = value(readRunForDecision(lock, RUN_ID));
+    const before = snapshot(root);
+    const result = appendBudgetEvent(lock, basis, RESERVE, AT[1]);
+    if (expected === 'recorded_sync_unconfirmed') {
+      const done = appended(result);
+      assert.equal(done.kind, 'recorded_sync_unconfirmed', label);
+      assert.deepEqual(done.run.anchor, cleanRun.anchor, label);
+      assert.deepEqual(readFileSync(eventsPath(root)), cleanEvents, label);
+      assert.deepEqual(readFileSync(statePath(root)), cleanState, label);
+    } else {
+      assert.equal(code(result), expected, label);
+    }
+    if (expected === 'not_recorded') {
+      assert.deepEqual(snapshot(root), before, label);
+    }
+    value(releaseTaskLock(lock));
+
+    // An explicit retry with the real adapter and the same basis.
+    const snap = snapshot(root);
+    const fresh = lockFor(openStore(root));
+    const retried = appendBudgetEvent(fresh, basis, RESERVE, AT[1]);
+    if (retry === 'recorded') {
+      const done = appended(retried);
+      assert.equal(done.kind, 'recorded', label);
+      assert.deepEqual(done.run.anchor, cleanRun.anchor, label);
+      assert.deepEqual(readFileSync(eventsPath(root)), cleanEvents, label);
+      assert.deepEqual(readFileSync(statePath(root)), cleanState, label);
+    } else {
+      assert.equal(code(retried), retry, label);
+      assert.deepEqual(snapshot(root), snap, label);
+    }
+    value(releaseTaskLock(fresh));
+  }
+});
+
+test('a torn budget line is inconsistent, kept, and refuses every retry', (t) => {
+  const root = v2Run(t);
+  let eventsFd = -1;
+  const torn = wrap(nodeRunStoreFs, (name, args, call) => {
+    if (name === 'write' && args[0] === eventsFd) {
+      const [fd, bytes, offset] = args as [number, Uint8Array, number, number];
+      nodeRunStoreFs.write(fd, bytes, offset, 12);
+      throw new Error('injected failure');
+    }
+    const result = call();
+    if (name === 'openAppend' && isOpened(result)) {
+      eventsFd = result.fd;
+    }
+    return result;
+  });
+  const lock = lockFor(openStore(root, torn));
+  const basis = value(readRunForDecision(lock, RUN_ID));
+  assert.equal(
+    code(appendBudgetEvent(lock, basis, RESERVE, AT[1])),
+    'run_record_inconsistent/torn_line',
+  );
+  value(releaseTaskLock(lock));
+  const before = snapshot(root);
+  const fresh = lockFor(openStore(root));
+  assert.equal(code(readRunForDecision(fresh, RUN_ID)), 'run_record_inconsistent/torn_line');
+  assert.equal(
+    code(appendBudgetEvent(fresh, basis, RESERVE, AT[1])),
+    'run_record_inconsistent/torn_line',
+  );
+  assert.equal(
+    code(appendEvent(fresh, RUN_ID, { type: 'start_round' }, AT[1])),
+    'run_record_inconsistent/torn_line',
+  );
+  assert.deepEqual(snapshot(root), before);
+  const text = readFileSync(eventsPath(root), 'utf8');
+  assert.ok(text.startsWith(`${L0_V2}\n`) && text.length > L0_V2.length + 1);
+});
+
+test('a log that changed before the budget write is not recorded, and a retry records', (t) => {
+  const root = v2Run(t);
+  let appendFd = -1;
+  const grows = wrap(nodeRunStoreFs, (name, args, call) => {
+    if (name === 'close' && args[0] === appendFd) {
+      appendFd = -1;
+    }
+    const result = call();
+    if (name === 'openAppend' && isOpened(result)) {
+      appendFd = result.fd;
+    }
+    if (name === 'fstat' && args[0] === appendFd) {
+      return { ...(result as object), size: (result as { size: number }).size + 1 };
+    }
+    return result;
+  });
+  const lock = lockFor(openStore(root, grows));
+  const basis = value(readRunForDecision(lock, RUN_ID));
+  const before = snapshot(root);
+  assert.equal(code(appendBudgetEvent(lock, basis, RESERVE, AT[1])), 'not_recorded');
+  assert.deepEqual(snapshot(root), before);
+  value(releaseTaskLock(lock));
+  const fresh = lockFor(openStore(root));
+  const done = appended(appendBudgetEvent(fresh, basis, RESERVE, AT[1]));
+  assert.equal(done.run.eventCount, 2);
+});
+
+test('losing the lock or the root around a budget write is reported and writes nothing', (t) => {
+  // The lock is replaced after the decision read, before the write.
+  {
+    const root = v2Run(t);
+    const lockPath = join(root, 'runs', TASK, '.lock');
+    let armed = false;
+    let seen = 0;
+    const fs = wrap(nodeRunStoreFs, (name, args, call) => {
+      if (armed && name === 'lstat' && args[0] === lockPath && ++seen === 3) {
+        unlinkSync(lockPath);
+        writeFileSync(lockPath, 'replacement', { mode: 0o600 });
+      }
+      return call();
+    });
+    const lock = lockFor(openStore(root, fs));
+    const basis = value(readRunForDecision(lock, RUN_ID));
+    const before = snapshot(root);
+    armed = true;
+    assert.equal(code(appendBudgetEvent(lock, basis, RESERVE, AT[1])), 'lock_lost');
+    assert.equal(seen, 3);
+    assert.deepEqual(snapshot(root), before);
+    assert.equal(readFileSync(lockPath, 'utf8'), 'replacement');
+    assert.equal(code(releaseTaskLock(lock)), 'lock_lost');
+  }
+  // The root changes after the decision read, before the write.
+  {
+    const root = v2Run(t);
+    let armed = false;
+    let seen = 0;
+    const fs = wrap(nodeRunStoreFs, (name, args, call) => {
+      if (armed && name === 'lstat' && args[0] === root && ++seen === 2) {
+        chmodSync(root, 0o750);
+      }
+      return call();
+    });
+    const lock = lockFor(openStore(root, fs));
+    const basis = value(readRunForDecision(lock, RUN_ID));
+    const before = snapshot(root);
+    armed = true;
+    assert.equal(code(appendBudgetEvent(lock, basis, RESERVE, AT[1])), 'store_invalid');
+    assert.equal(seen, 2);
+    chmodSync(root, 0o700);
+    assert.deepEqual(snapshot(root), before);
+    value(releaseTaskLock(lock));
+    // Nothing was written, so the same basis still records.
+    const fresh = lockFor(openStore(root));
+    assert.equal(appended(appendBudgetEvent(fresh, basis, RESERVE, AT[1])).run.eventCount, 2);
+  }
+  // The lock is lost while a failure is being classified.
+  {
+    const root = v2Run(t);
+    const lockPath = join(root, 'runs', TASK, '.lock');
+    let armed = false;
+    const fs = wrap(nodeRunStoreFs, (name, _args, call) => {
+      if (armed && name === 'openAppend') {
+        armed = false;
+        unlinkSync(lockPath);
+        writeFileSync(lockPath, 'replacement', { mode: 0o600 });
+        throw new Error('injected failure');
+      }
+      return call();
+    });
+    const lock = lockFor(openStore(root, fs));
+    const basis = value(readRunForDecision(lock, RUN_ID));
+    const before = snapshot(root);
+    armed = true;
+    assert.equal(code(appendBudgetEvent(lock, basis, RESERVE, AT[1])), 'outcome_unknown');
+    assert.deepEqual(snapshot(root), before);
+    assert.equal(readFileSync(lockPath, 'utf8'), 'replacement');
+  }
+});
+
+test('mixed versions are refused on read, and one task may hold both versions', (t) => {
+  // A real version 2 budget line.
+  const reference = v2Run(t);
+  const refLock = lockFor(openStore(reference));
+  appended(appendBudgetEvent(refLock, value(readRunForDecision(refLock, RUN_ID)), RESERVE, AT[1]));
+  value(releaseTaskLock(refLock));
+  const budgetLine = readFileSync(eventsPath(reference), 'utf8').split('\n')[1] ?? '';
+  assert.ok(budgetLine.includes('"event_schema_version":2'));
+
+  const tampered: [(t: TestContext) => string, string][] = [
+    // A version 1 log followed by a version 2 line.
+    [genesisRun, `${L0}\n${budgetLine}\n`],
+    // A version 2 log followed by a version 1 line.
+    [
+      v2Run,
+      `${L0_V2}\n${budgetLine.replace('"event_schema_version":2', '"event_schema_version":1')}\n`,
+    ],
+  ];
+  for (const [make, log] of tampered) {
+    const root = make(t);
+    const lock = lockFor(openStore(root));
+    const basis = value(readRunForDecision(lock, RUN_ID));
+    writeFileSync(eventsPath(root), log);
+    const before = snapshot(root);
+    const expected = 'run_record_inconsistent/bad_envelope';
+    assert.equal(code(readRunForDecision(lock, RUN_ID)), expected);
+    assert.equal(code(appendBudgetEvent(lock, basis, claudeReserved('inv-2'), AT[2])), expected);
+    assert.equal(code(appendEvent(lock, RUN_ID, { type: 'start_round' }, AT[2])), expected);
+    assert.deepEqual(snapshot(root), before);
+    value(releaseTaskLock(lock));
+  }
+
+  // One task holding a version 1 and a version 2 run.
+  const root = tempRoot(t);
+  const store = openStore(root);
+  const lock = lockFor(store);
+  value(createRun(lock, GENESIS, AT[0]));
+  const second = value(createRun(lock, { ...GENESIS, runId: OTHER_RUN_ID }, AT[0], V2));
+  appended(appendBudgetEvent(lock, second, RESERVE, AT[1]));
+  const runs = listTaskRuns(lock);
+  assert.ok(runs.ok, JSON.stringify(runs));
+  const listed = runs.value.map((run) => [
+    run.genesis.runId,
+    eventSchemaVersionFor(run),
+    run.eventCount,
+  ]);
+  assert.deepEqual(listed, [
+    [RUN_ID, 1, 1],
+    [OTHER_RUN_ID, 2, 2],
+  ]);
+  for (const run of runs.value) {
+    assert.deepEqual(Object.keys(run).sort(), VERIFIED_RUN_KEYS);
+  }
+  const inspected = inspectTaskRuns(store, TASK);
+  assert.ok(inspected.ok, JSON.stringify(inspected));
+  const rows = inspected.value.map((entry) => [entry.runId, entry.eventCount, entry.state]);
+  assert.deepEqual(rows, [
+    [RUN_ID, 1, 'planning'],
+    [OTHER_RUN_ID, 2, 'planning'],
+  ]);
+  for (const entry of inspected.value) {
+    assert.deepEqual(Object.keys(entry).sort(), INSPECTION_KEYS);
+  }
+  assert.deepEqual(
+    Object.keys(value(readRunDiagnostic(store, TASK, OTHER_RUN_ID))),
+    Object.keys(value(readRunDiagnostic(store, TASK, RUN_ID))),
+  );
+  value(releaseTaskLock(lock));
+});
+
+test('existing store codes keep their order; budget refusals carry fixed codes only', (t) => {
+  assert.deepEqual([...STORE_CODES], [
+    'store_invalid',
+    'invalid_id',
+    'task_locked',
+    'lock_lost',
+    'task_mismatch',
+    'run_exists',
+    'run_missing',
+    'encode_refused',
+    'run_record_inconsistent',
+    'write_failed',
+    'plan_publication_required',
+    'options_invalid',
+    'budget_append_required',
+  ]);
+  assert.deepEqual([...STORE_REASONS], [
+    'missing_log',
+    'unsafe_entry',
+    'unreadable',
+    'changed_during_read',
+    'task_id_mismatch',
+    'stale_temp_file',
+    'plan_file_changed',
+    'plan_invalid',
+    'plan_not_canonical',
+  ]);
+  const budgetCodes = ['anchor_moved', 'version_mismatch', 'not_recorded', 'outcome_unknown'];
+  assert.deepEqual([...BUDGET_APPEND_CODES], budgetCodes);
+  assert.ok(Object.isFrozen(BUDGET_APPEND_CODES));
+
+  const root = genesisRun(t);
+  const lock = lockFor(openStore(root));
+  const basis = value(readRunForDecision(lock, RUN_ID));
+  const results: (BudgetAppendResult | StoreResult<unknown>)[] = [
+    appendBudgetEvent(lock, basis, RESERVE, AT[1]),
+    appendBudgetEvent(lock, basis, null as never, AT[1]),
+    createRun(lock, GENESIS, AT[0], { eventSchemaVersion: 3 } as never),
+    appendEvent(lock, RUN_ID, RESERVE, AT[1]),
+  ];
+  for (const result of results) {
+    assert.equal(result.ok, false);
+    const json = JSON.stringify(result);
+    assert.ok(!json.includes(root), json);
+    assert.ok(!json.includes('inv-1'), json);
+    assert.ok(
+      !result.ok &&
+        ((STORE_CODES as readonly string[]).includes(result.code) ||
+          (BUDGET_APPEND_CODES as readonly string[]).includes(result.code)),
+    );
+  }
 });
