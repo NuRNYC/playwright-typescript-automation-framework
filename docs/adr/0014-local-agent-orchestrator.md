@@ -871,8 +871,8 @@ version needs the review repeated. _(Clarification — proposed,
 script environments on macOS with npm `11.19.1` and Node `v24.22.3`. It
 found the names below plus those added in parts 2 and 4, each recorded
 with its source and, where it depends on the platform, its platform.
-Linux is not yet observed: the same test must pass in the CI `checks`
-job's unit tests on Ubuntu before the Linux names are fixed.
+The Ubuntu CI fixture observed the same npm and Node versions, with
+`PWD` as the only shell-added name in both scripts.
 
 A script's environment has four parts _(clarification — proposed,
 2026-12-01; previously three)_.
@@ -934,10 +934,9 @@ A script's environment has four parts _(clarification — proposed,
      CoreFoundation adds to every process
      (`0x<uid>:0x<script>:0x<region>`).
 
-   They carry no operator configuration or credential. On Linux, where
-   `sh` is usually `dash`, they are not yet observed: until the CI
-   `checks` job's unit tests record them, a Linux script may hold at most
-   `PWD`, `SHLVL` and `_` from the shell and nothing from the platform.
+   They carry no operator configuration or credential. On Ubuntu CI, both the
+   outer and nested scripts held `PWD` (the package directory) from the
+   shell and no platform-added names.
    The code keeps these lists, by source and platform, in
    `NPM_SCRIPT_ENV_ADDED` (`src/orchestrator/child-env.ts`).
 
@@ -1593,12 +1592,9 @@ Phase 1 unit tests must cover:
       npm-created list above, and an unknown name fails the test;
       _(clarification — proposed, 2026-12-01)_ "the npm-created list"
       includes the part 2 additions, and the part 4 names count only for
-      their source and the platform under test. On an observed platform
-      (macOS) each part 4 name must be present with its recorded value; on
-      a platform not yet observed (Linux) any subset of its provisional
-      names is accepted, with values checked when present, and every
-      other name still fails. The Linux observation is the same test in
-      the CI `checks` job's unit tests;
+      their source and the platform under test. On macOS and Linux CI each
+      part 4 name listed for the platform must be present with its
+      recorded value, and every other name still fails;
     - no canary value appears in any recorded value, in npm's output or in
       the per-run npm folder;
     - no `npm_config_*` value names the synthetic operator home or its
@@ -1824,8 +1820,8 @@ deployment. The maintainer approves every merge.
 _(Clarification — proposed, 2026-12-01.)_ Open question 12: the section 6
 script-environment description is confirmed on macOS by the Phase 1
 fixture test (npm `11.19.1`, Node `v24.22.3`), with the additions in
-section 6 parts 2 and 4. Linux is pending the same test in the CI `checks`
-job. Whether npm reads operator configuration in Phase 3b stays open.
+section 6 parts 2 and 4. The Ubuntu CI `checks` job also demonstrated
+the outer and nested script environments with the same npm and Node versions. Whether npm reads operator configuration in Phase 3b stays open.
 
 ## Consequences
 

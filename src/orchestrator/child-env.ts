@@ -126,9 +126,7 @@ export const NPM_SCRIPT_ENV = Object.freeze({
  * Names a script environment also holds beyond `NPM_SCRIPT_ENV` (section 6,
  * parts 2 and 4, clarification of 2026-12-01), kept apart by source and,
  * where it depends on the platform, by `process.platform` value. Observed by
- * the Phase 1 fixture test with npm `11.19.1` on macOS; the Linux entries
- * are provisional until the CI `checks` job's unit tests observe them
- * (`observed`). Like `NPM_SCRIPT_ENV`, these names never enter a direct
+ * the Phase 1 fixture test with npm `11.19.1` on macOS and Ubuntu CI. Like `NPM_SCRIPT_ENV`, these names never enter a direct
  * child environment, and any name in none of the lists fails the fixture.
  * - `npmConfig` (npm, part 2): settings npm re-exports although no layer
  *   sets them: `allow_scripts` and `noproxy` (empty), `init_module` (in the
@@ -154,15 +152,14 @@ export const NPM_SCRIPT_ENV_ADDED = Object.freeze({
   npm: Object.freeze(['EDITOR'] as const),
   shell: Object.freeze({
     darwin: Object.freeze(['PWD', 'SHLVL', '_'] as const),
-    /** Provisional: at most these names, until observed on Linux. */
-    linux: Object.freeze(['PWD', 'SHLVL', '_'] as const),
+    linux: Object.freeze(['PWD'] as const),
   }),
   platform: Object.freeze({
     darwin: Object.freeze(['__CF_USER_TEXT_ENCODING'] as const),
     linux: Object.freeze([] as const),
   }),
   /** Whether a platform's `shell` and `platform` lists were observed exactly. */
-  observed: Object.freeze({ darwin: true, linux: false }),
+  observed: Object.freeze({ darwin: true, linux: true }),
 });
 
 export type ChildEnvironment = Readonly<Record<string, string>>;

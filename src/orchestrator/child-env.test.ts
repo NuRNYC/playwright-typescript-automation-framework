@@ -695,7 +695,7 @@ test('the observed script-environment additions are frozen, disjoint and never d
   for (const value of [added, added.shell, added.platform, added.observed, ...lists]) {
     assert.ok(Object.isFrozen(value));
   }
-  assert.deepEqual(added.observed, { darwin: true, linux: false });
+  assert.deepEqual(added.observed, { darwin: true, linux: true });
   // Sources are disjoint from each other and from the modeled npm list.
   const bySource = [
     added.npmConfig,
