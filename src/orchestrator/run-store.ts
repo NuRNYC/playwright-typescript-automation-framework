@@ -126,6 +126,28 @@
  * two observations, a consistent rewrite of both record files, or anything
  * that happens after it returns.
  *
+ * Event schema version 2 (ADR-0014 section 8; offline store opt-in).
+ * `createRun` takes optional per-call options: omitted, empty or
+ * `eventSchemaVersion: 1` create a version 1 run with unchanged bytes;
+ * `eventSchemaVersion: 2` creates a version 2 run. Anything else is
+ * `options_invalid`, before any file-system call. The version is fixed at
+ * genesis; reads, enumerations and inspections keep their shapes for both
+ * versions. Budget events are recorded only by `appendBudgetEvent`;
+ * `appendEvent` refuses them (`budget_append_required`) before any
+ * file-system call, and `recordPlanApproval` accepts only `plan_approved`.
+ * `appendBudgetEvent` appends one budget event only while a fresh verified
+ * read still has the caller's basis anchor and the run is version 2. It
+ * encodes the event and its exact next anchor once, rechecks the lock and
+ * root, and uses the ordinary log and state write. A failure after the
+ * decision read is classified from one fresh locked read of the same run
+ * directory and log file: the exact expected next anchor is recorded with the
+ * final sync unconfirmed; the exact original anchor is `not_recorded`; a
+ * torn, partial, unreadable or otherwise unverifiable record, or any other
+ * anchor, is inconsistent and kept; a lost lock or changed root while
+ * classifying is `outcome_unknown`. Nothing is retried or repaired. Which
+ * lifecycle states may take a budget event, and any command that creates a
+ * version 2 run, are later slices.
+ *
  * Refusals carry fixed codes and reasons only: never paths or content.
  */
 import { createHash } from 'node:crypto';
@@ -150,13 +172,20 @@ import {
   type ReadCode,
   type ReadOnlyFs,
 } from './note-file.ts';
+import { isBudgetEventType } from './budget-record.ts';
 import {
+  BUDGET_EVENT_SCHEMA_VERSION,
+  EVENT_SCHEMA_VERSION,
   RUN_RECORD_LIMITS,
   encodeGenesis,
   encodeNext,
+  eventSchemaVersionFor,
   verifyRunRecord,
   type EncodeRefusal,
+  type EncodeResult,
+  type EventSchemaVersion,
   type RecordEvent,
+  type RunAnchor,
   type RunGenesis,
   type RunRecordReason,
   type VerifiedRun,
@@ -210,6 +239,10 @@ export const STORE_CODES = Object.freeze([
   'write_failed',
   /** `appendEvent` was given `plan_ready`; only `publishPlan` records it. */
   'plan_publication_required',
+  /** `createRun` options that are not omitted, empty, or a version 1 or 2. */
+  'options_invalid',
+  /** `appendEvent` was given a budget event; only `appendBudgetEvent` records it. */
+  'budget_append_required',
 ] as const);
 export type StoreCode = (typeof STORE_CODES)[number];
 
@@ -356,6 +389,40 @@ export type ApprovalRecordResult =
   | { readonly ok: true; readonly value: ApprovalRecord }
   | StoreRefusal
   | { readonly ok: false; readonly code: ApprovalRecordCode };
+
+/** Per-call `createRun` options. Omitted: a version 1 run. */
+export interface CreateRunOptions {
+  /** 1 (the default) or 2, which admits budget events for the run's life. */
+  readonly eventSchemaVersion?: EventSchemaVersion;
+}
+
+/** The only event `appendBudgetEvent` accepts. */
+export type BudgetAppendEvent = Extract<RecordEvent, { readonly type: 'budget' }>;
+
+/** Why a budget append is refused or not known to have happened. */
+export const BUDGET_APPEND_CODES = Object.freeze([
+  /** The run's verified anchor is not the caller's basis anchor. */
+  'anchor_moved',
+  /** The run's event schema version does not admit budget events. */
+  'version_mismatch',
+  /** A failure left the exact original anchor: the event was not recorded. */
+  'not_recorded',
+  /** The lock was lost, or the root changed, while classifying a failure. */
+  'outcome_unknown',
+] as const);
+export type BudgetAppendCode = (typeof BUDGET_APPEND_CODES)[number];
+
+/** A recorded budget event. */
+export interface BudgetAppendRecord {
+  /** `recorded_sync_unconfirmed`: recorded, but a later sync failed. */
+  readonly kind: 'recorded' | 'recorded_sync_unconfirmed';
+  readonly run: VerifiedRun;
+}
+
+export type BudgetAppendResult =
+  | { readonly ok: true; readonly value: BudgetAppendRecord }
+  | StoreRefusal
+  | { readonly ok: false; readonly code: BudgetAppendCode };
 
 /** An opened store. Opaque; only this module creates one. */
 export interface RunStore {
@@ -526,13 +593,21 @@ export function releaseTaskLock(lock: TaskLock): StoreResult<undefined> {
  * Creates a new run under the lock: the run directory exclusively (an
  * existing one is `run_exists`), then the genesis log, then `state.json`
  * through a temporary file. Returns the encoder's verified run; after a
- * `write_failed`, read again to see what is on disk.
+ * `write_failed`, read again to see what is on disk. `options` are read once
+ * and checked before anything else: omitted, `{}` or `eventSchemaVersion: 1`
+ * keep the version 1 encoding call unchanged; `eventSchemaVersion: 2` creates
+ * a version 2 run; anything else is `options_invalid`.
  */
 export function createRun(
   lock: TaskLock,
   genesis: RunGenesis,
   at: string,
+  options?: CreateRunOptions,
 ): StoreResult<VerifiedRun> {
+  const version = snapshotCreateOptions(options);
+  if (version === undefined) {
+    return refuse('options_invalid');
+  }
   // One read of each supplied field; everything below uses this snapshot.
   const supplied = snapshotFields(genesis);
   if (supplied === undefined || !isTaskId(supplied.taskId) || !isRunId(supplied.runId)) {
@@ -545,7 +620,13 @@ export function createRun(
   if (supplied.taskId !== ls.taskId) {
     return refuse('task_mismatch');
   }
-  const encoded = encodeGenesis(supplied as unknown as RunGenesis, at);
+  // Version 1 keeps the exact call it had before the opt-in existed.
+  const encoded =
+    version === BUDGET_EVENT_SCHEMA_VERSION
+      ? encodeGenesis(supplied as unknown as RunGenesis, at, undefined, {
+          eventSchemaVersion: BUDGET_EVENT_SCHEMA_VERSION,
+        })
+      : encodeGenesis(supplied as unknown as RunGenesis, at);
   if (!encoded.ok) {
     return { ok: false, code: 'encode_refused', reason: encoded.reason };
   }
@@ -585,7 +666,9 @@ export function createRun(
  * the opened log is the verified file at the verified size, writes and syncs
  * the line, then replaces `state.json`. After a `write_failed`, read again.
  * `plan_ready` is refused (`plan_publication_required`) before any file-system
- * call: only `publishPlan` records it.
+ * call: only `publishPlan` records it. A budget event (`budget`, or a budget
+ * wire type) is refused (`budget_append_required`) the same way: only
+ * `appendBudgetEvent` records it.
  */
 export function appendEvent(
   lock: TaskLock,
@@ -609,6 +692,9 @@ export function appendEvent(
   }
   if (supplied.type === 'plan_ready') {
     return refuse('plan_publication_required');
+  }
+  if (supplied.type === 'budget' || isBudgetEventType(supplied.type)) {
+    return refuse('budget_append_required');
   }
   const ls = LOCKS.get(lock);
   if (ls === undefined || !ls.live) {
@@ -1218,6 +1304,211 @@ function sameBinding(
     recorded.planDigest === expected.planDigest &&
     recorded.baseCommit === expected.baseCommit
   );
+}
+
+// ---------------------------------------------------------------------------
+// Budget append (event schema version 2)
+// ---------------------------------------------------------------------------
+
+/**
+ * Appends one budget event under the lock, only while the run's fresh
+ * verified read still has `basis`'s anchor and the run is version 2 (see the
+ * module comment). `event` is read once into a frozen copy; it and `at` are
+ * encoded once, with the exact next anchor, before anything is written.
+ * Never retries or repairs.
+ */
+export function appendBudgetEvent(
+  lock: TaskLock,
+  basis: VerifiedRun,
+  event: BudgetAppendEvent,
+  at: string,
+): BudgetAppendResult {
+  // Everything up to the lock lookup touches no file.
+  const expected = snapshotBasis(basis);
+  if (expected === undefined) {
+    return refuse('invalid_id');
+  }
+  const frozen = snapshotBudgetEvent(event);
+  if (frozen === undefined) {
+    return { ok: false, code: 'encode_refused', reason: 'bad_event' };
+  }
+  const ls = LOCKS.get(lock);
+  if (ls === undefined || !ls.live) {
+    return refuse('lock_lost');
+  }
+  if (expected.taskId !== ls.taskId) {
+    return refuse('task_mismatch');
+  }
+  const st = ls.store;
+  const { fs, uid } = st;
+  const runDir = join(st.root, 'runs', ls.taskId, expected.runId);
+
+  // The decision read. Nothing is written before it.
+  let fresh: Verified;
+  try {
+    if (!confirmLock(ls)) {
+      return refuse('lock_lost');
+    }
+    if (!rootStillSafe(st)) {
+      return refuse('store_invalid');
+    }
+    const read = readVerified(st, ls.taskId, expected.runId);
+    if (!read.ok) {
+      return read;
+    }
+    fresh = read.value;
+    if (!confirmLock(ls)) {
+      return refuse('lock_lost');
+    }
+  } catch {
+    return inconsistent('unreadable');
+  }
+  if (!matchesBasis(fresh.run, expected)) {
+    return { ok: false, code: 'anchor_moved' };
+  }
+  if (eventSchemaVersionFor(fresh.run) !== BUDGET_EVENT_SCHEMA_VERSION) {
+    return { ok: false, code: 'version_mismatch' };
+  }
+  // The exact event, state and next anchor, before anything is written.
+  let encoded: EncodeResult;
+  try {
+    encoded = encodeNext(fresh.run, frozen as unknown as RecordEvent, at);
+  } catch {
+    return { ok: false, code: 'encode_refused', reason: 'bad_event' };
+  }
+  if (!encoded.ok) {
+    return { ok: false, code: 'encode_refused', reason: encoded.reason };
+  }
+  const original = fresh.run.anchor;
+  const next = encoded.run.anchor;
+  try {
+    // The lock must still be this command's after the read, before any write.
+    if (!confirmLock(ls)) {
+      return refuse('lock_lost');
+    }
+    if (!rootStillSafe(st)) {
+      return refuse('store_invalid');
+    }
+    const written = writeEvent(fs, uid, runDir, fresh, encoded.line, encoded.state);
+    if (written !== 'written') {
+      return classifyBudgetAppend(ls, expected.runId, fresh, original, next);
+    }
+  } catch {
+    return classifyBudgetAppend(ls, expected.runId, fresh, original, next);
+  }
+  return { ok: true, value: Object.freeze({ kind: 'recorded', run: encoded.run }) };
+}
+
+/**
+ * After a failed budget append, classifies the outcome from one fresh read
+ * under the lock, of the same run directory and log file the decision read
+ * saw. Recorded only at the exact expected next anchor; `not_recorded` only
+ * at the exact original anchor; anything else is inconsistent and kept.
+ * Never retries, writes or repairs.
+ */
+function classifyBudgetAppend(
+  ls: LockState,
+  runId: string,
+  fresh: Verified,
+  original: RunAnchor,
+  next: RunAnchor,
+): BudgetAppendResult {
+  const st = ls.store;
+  if (!lockAndRootHeld(ls)) {
+    return { ok: false, code: 'outcome_unknown' };
+  }
+  let read: StoreResult<Verified>;
+  try {
+    read = readVerified(st, ls.taskId, runId);
+  } catch {
+    read = inconsistent('unreadable');
+  }
+  // The observation counts only if the lock and root held throughout.
+  if (!lockAndRootHeld(ls)) {
+    return { ok: false, code: 'outcome_unknown' };
+  }
+  if (!read.ok) {
+    // A torn, partial or unverifiable record is kept and refused.
+    return read.code === 'run_record_inconsistent' ? read : inconsistent('unreadable');
+  }
+  const seen = read.value;
+  if (
+    seen.runDirIdentity !== fresh.runDirIdentity ||
+    seen.eventsIdentity !== fresh.eventsIdentity
+  ) {
+    return inconsistent('changed_during_read');
+  }
+  if (sameAnchor(seen.run.anchor, next) && seen.run.eventCount === next.seq + 1) {
+    return {
+      ok: true,
+      value: Object.freeze({ kind: 'recorded_sync_unconfirmed', run: seen.run }),
+    };
+  }
+  if (sameAnchor(seen.run.anchor, original) && seen.run.eventCount === original.seq + 1) {
+    return { ok: false, code: 'not_recorded' };
+  }
+  return inconsistent('changed_during_read');
+}
+
+/** Whether the lock is still this command's and the root still the store's. */
+function lockAndRootHeld(ls: LockState): boolean {
+  try {
+    return confirmLock(ls) && rootStillSafe(ls.store);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * A frozen copy of a `budget` event, reading each own enumerable field once.
+ * Extra keys are kept, so the encoder's exact-field check still applies.
+ * The record itself is encoded exactly once, by the encoder.
+ */
+function snapshotBudgetEvent(event: unknown): Readonly<Record<string, unknown>> | undefined {
+  try {
+    const copy = snapshotFields(event);
+    return copy?.type === 'budget' ? copy : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The event schema version that `createRun` options select, reading the one
+ * allowed own data property once; `undefined` for anything else. Omitted
+ * options and an empty plain object are version 1. A non-plain object, a
+ * getter, a symbol or any other key, or a value other than 1 or 2 is refused.
+ */
+function snapshotCreateOptions(options: unknown): EventSchemaVersion | undefined {
+  if (options === undefined) {
+    return EVENT_SCHEMA_VERSION;
+  }
+  try {
+    if (!isRecordLike(options)) {
+      return undefined;
+    }
+    const proto: unknown = Object.getPrototypeOf(options);
+    if (proto !== Object.prototype && proto !== null) {
+      return undefined;
+    }
+    const keys = Reflect.ownKeys(options);
+    if (keys.length === 0) {
+      return EVENT_SCHEMA_VERSION;
+    }
+    if (keys.length !== 1 || keys[0] !== 'eventSchemaVersion') {
+      return undefined;
+    }
+    const field = Object.getOwnPropertyDescriptor(options, 'eventSchemaVersion');
+    if (field === undefined || !('value' in field)) {
+      return undefined;
+    }
+    const chosen: unknown = field.value;
+    return chosen === EVENT_SCHEMA_VERSION || chosen === BUDGET_EVENT_SCHEMA_VERSION
+      ? chosen
+      : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /** Why a plan file's metadata rules it out, if it does. */
