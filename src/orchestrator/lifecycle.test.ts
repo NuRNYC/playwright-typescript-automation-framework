@@ -7,6 +7,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
+  BLOCK_REASONS,
   MAX_REPAIR_ROUNDS,
   PAUSE_REASONS,
   RUN_EVENT_TYPES,
@@ -57,6 +58,7 @@ const E = {
   budget: { type: 'budget_paused', reason: 'budget_insufficient' },
   died: { type: 'process_died' },
   abort: { type: 'abort' },
+  blocked: { type: 'run_blocked', reason: 'writer_may_be_active' },
 } as const satisfies Record<string, RunEvent | ((round: number) => RunEvent)>;
 
 /** One representative, well-formed event of each type (round 0 for approvals). */
@@ -75,6 +77,7 @@ function sampleEvents(): RunEvent[] {
     E.budget,
     E.died,
     E.abort,
+    E.blocked,
   ];
 }
 
@@ -141,20 +144,61 @@ const ACTIVE: readonly RunState[] = [
 
 /** Hand-written allowed (state, event type) pairs from ADR-0014 section 3. */
 const ALLOWED: Readonly<Record<RunState, readonly string[]>> = {
-  planning: ['plan_ready', 'budget_paused', 'process_died', 'abort'],
-  awaiting_plan_approval: ['plan_approved', 'budget_paused', 'process_died', 'abort'],
-  plan_approved: ['start_round', 'inputs_changed', 'budget_paused', 'process_died', 'abort'],
+  planning: ['plan_ready', 'budget_paused', 'process_died', 'abort', 'run_blocked'],
+  awaiting_plan_approval: [
+    'plan_approved',
+    'budget_paused',
+    'process_died',
+    'abort',
+    'run_blocked',
+  ],
+  plan_approved: [
+    'start_round',
+    'inputs_changed',
+    'budget_paused',
+    'process_died',
+    'abort',
+    'run_blocked',
+  ],
   awaiting_round_approval: [
     'round_approved',
     'inputs_changed',
     'budget_paused',
     'process_died',
     'abort',
+    'run_blocked',
   ],
-  implementing: ['implementation_finished', 'budget_paused', 'process_died', 'abort'],
-  verifying: ['verification_passed', 'violation', 'budget_paused', 'process_died', 'abort'],
-  reviewing: ['review_passed', 'changes_requested', 'budget_paused', 'process_died', 'abort'],
-  repairing: ['start_round', 'inputs_changed', 'budget_paused', 'process_died', 'abort'],
+  implementing: [
+    'implementation_finished',
+    'budget_paused',
+    'process_died',
+    'abort',
+    'run_blocked',
+  ],
+  verifying: [
+    'verification_passed',
+    'violation',
+    'budget_paused',
+    'process_died',
+    'abort',
+    'run_blocked',
+  ],
+  reviewing: [
+    'review_passed',
+    'changes_requested',
+    'budget_paused',
+    'process_died',
+    'abort',
+    'run_blocked',
+  ],
+  repairing: [
+    'start_round',
+    'inputs_changed',
+    'budget_paused',
+    'process_died',
+    'abort',
+    'run_blocked',
+  ],
   ready_for_review: [],
   paused_for_human: [],
   blocked: [],
@@ -181,6 +225,7 @@ test('tables are frozen and complete', () => {
     RUN_EVENT_TYPES,
     VIOLATION_REASONS,
     PAUSE_REASONS,
+    BLOCK_REASONS,
   ] as readonly (readonly string[])[]) {
     assert.ok(Object.isFrozen(list));
   }
@@ -339,6 +384,38 @@ test('stops, pauses, interruption and abort', () => {
   for (const event of sampleEvents().filter((e) => e.type !== 'abort')) {
     assert.deepEqual(transition(interrupted, event), { ok: false, code: 'illegal_transition' });
   }
+  // A failed preflight, writer or tool check blocks from every active state,
+  // with any block reason; violation reasons are a subset of block reasons.
+  assert.deepEqual(BLOCK_REASONS, [
+    'path_violation',
+    'symlink_escape',
+    'credential_finding',
+    'unclear_origin',
+    'writer_may_be_active',
+    'tool_path_not_approved',
+    'npm_builtin_config_present',
+    'project_npmrc_present',
+    'npm_ancestor_bin_present',
+  ]);
+  for (const reason of BLOCK_REASONS) {
+    for (const state of ACTIVE) {
+      const p = at(state, roundFor(state), state === 'awaiting_round_approval' ? 'high' : 'normal');
+      assert.deepEqual(transition(p, { type: 'run_blocked', reason }), {
+        ok: true,
+        next: { ...p, state: 'blocked' },
+      });
+    }
+    assert.deepEqual(transition(at('interrupted'), { type: 'run_blocked', reason }), {
+      ok: false,
+      code: 'illegal_transition',
+    });
+  }
+  for (const reason of ['budget_insufficient', 'other', undefined, 1]) {
+    assert.deepEqual(transition(at('verifying'), { type: 'run_blocked', reason } as never), {
+      ok: false,
+      code: 'invalid_event',
+    });
+  }
   // Violations block only from verifying.
   for (const reason of VIOLATION_REASONS) {
     assert.deepEqual(transition(at('verifying', 1), { type: 'violation', reason }), {
@@ -382,7 +459,8 @@ test('every transition outside the table is refused and nothing changes', () => 
     }
   }
   assert.equal(checked, allPositions().length * sampleEvents().length);
-  assert.equal(checked, 1755);
+  // 135 valid positions times 14 event types (13 before `run_blocked`).
+  assert.equal(checked, 1890);
   for (const state of TERMINAL_STATES) {
     assert.deepEqual(ALLOWED[state], []);
   }

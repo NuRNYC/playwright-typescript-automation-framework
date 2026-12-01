@@ -1359,8 +1359,8 @@ test('version 2 refuses mixed versions, budget genesis and a changed state versi
   // The same events at the run's version pass replay (and stop at the state).
   assert.equal(second(line(2, 'plan_ready', ready)), 'missing_state');
   assert.equal(second(line(2, 'budget_reserved', reserved)), 'missing_state');
-  // An unknown genesis version, as before.
-  assert.equal(reason(chain([S.genesis()], 3).lines, undefined), 'bad_genesis');
+  // An unknown genesis version, as before (3 is the round evidence version).
+  assert.equal(reason(chain([S.genesis()], 4).lines, undefined), 'bad_genesis');
   assert.equal(reason(chain([S.genesis()], 0).lines, undefined), 'bad_genesis');
   // Event 0 is always run_created; a budget event cannot be genesis.
   assert.equal(reason(chain([W.reserved('attempt-1')], 2).lines, undefined), 'bad_genesis');
@@ -1452,7 +1452,7 @@ test('the encoder refuses budget appends it cannot replay', () => {
 
 test('genesis options are validated like limits', () => {
   const bad: unknown[] = [
-    { eventSchemaVersion: 3 },
+    { eventSchemaVersion: 4 },
     { eventSchemaVersion: 0 },
     { eventSchemaVersion: '2' },
     { eventSchemaVersion: undefined },
@@ -1958,7 +1958,7 @@ test('version constants, reason lists and evidence accessors', () => {
   assert.equal(EVENT_SCHEMA_VERSION, 1);
   assert.equal(BUDGET_EVENT_SCHEMA_VERSION, 2);
   assert.equal(STATE_SCHEMA_VERSION, 1);
-  assert.deepEqual(EVENT_SCHEMA_VERSIONS, [1, 2]);
+  assert.deepEqual(EVENT_SCHEMA_VERSIONS, [1, 2, 3]);
   assert.ok(Object.isFrozen(EVENT_SCHEMA_VERSIONS));
   // Existing codes keep their order; the new one is appended.
   assert.deepEqual(RUN_RECORD_REASONS, [
@@ -1979,6 +1979,7 @@ test('version constants, reason lists and evidence accessors', () => {
     'anchor_mismatch',
     'state_mismatch',
     'budget_inconsistent',
+    'round_evidence_inconsistent',
   ]);
   assert.deepEqual(ENCODE_REFUSALS, [
     'unverified_run',
@@ -1989,6 +1990,7 @@ test('version constants, reason lists and evidence accessors', () => {
     'binding_inconsistent',
     'too_large',
     'budget_inconsistent',
+    'round_evidence_inconsistent',
   ]);
   // Budget and lifecycle wire types are disjoint.
   const lifecycle = new Set<string>([...RUN_EVENT_TYPES, 'run_created']);

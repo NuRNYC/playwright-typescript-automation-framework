@@ -260,6 +260,14 @@ export function validateInventory(
 }
 
 /**
+ * Whether `value` is an inventory issued by `validateInventory`. Constant
+ * time; reads no property of `value`.
+ */
+export function isValidatedInventory(value: unknown): value is Inventory {
+  return typeof value === 'object' && value !== null && issued.has(value as Inventory);
+}
+
+/**
  * Diffs two validated inventories by exact path. Lists are sorted by UTF-8
  * path order. Throws `TypeError` for an inventory not issued by
  * `validateInventory`.

@@ -60,7 +60,6 @@ import { validateInventory, type InventoryLimits } from './change-inventory.ts';
 import { MAX_REPAIR_ROUNDS } from './lifecycle.ts';
 import { acceptPlanBytes, MAX_RAW_PLAN_BYTES, parsePlanJson } from './plan-json.ts';
 import { MAX_PLAN_BYTES } from './plan.ts';
-import { isRunId } from './run-store.ts';
 
 export const ROUND_INSTRUCTIONS_SCHEMA = 'round-instructions/v1';
 export const ROUND_EVIDENCE_SCHEMA = 'round-evidence/v1';
@@ -188,6 +187,16 @@ export type RoundEvidenceResult =
   | RoundEvidenceFailure;
 
 const DIGEST = /^[0-9a-f]{64}$/;
+/**
+ * The run id form (ADR-0014 section 3), the same rule as `run-store.ts`.
+ * Kept local so this pure module imports nothing with file-system access,
+ * and so the store can use this module without an import cycle.
+ */
+const RUN_ID = /^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}$/;
+
+function isRunId(value: unknown): value is string {
+  return typeof value === 'string' && RUN_ID.test(value);
+}
 const BASE_INSTRUCTION_KEYS = [
   'instructions',
   'kind',

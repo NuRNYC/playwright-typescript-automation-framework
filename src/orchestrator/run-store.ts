@@ -136,8 +136,9 @@
  * `appendEvent` refuses them (`budget_append_required`) before any
  * file-system call, and `recordPlanApproval` accepts only `plan_approved`.
  * `appendBudgetEvent` appends one budget event only while a fresh verified
- * read still has the caller's basis anchor and the run is version 2. It
- * encodes the event and its exact next anchor once, rechecks the lock and
+ * read still has the caller's basis anchor and the run is version 2 or 3
+ * (version 3 includes every version 2 rule). It encodes the event and its
+ * exact next anchor once, rechecks the lock and
  * root, and uses the ordinary log and state write. A failure after the
  * decision read is classified from one fresh locked read of the same run
  * directory and log file: the exact expected next anchor is recorded with the
@@ -147,6 +148,28 @@
  * classifying is `outcome_unknown`. Nothing is retried or repaired. Which
  * lifecycle states may take a budget event, and any command that creates a
  * version 2 run, are later slices.
+ *
+ * Round evidence (event schema version 3; ADR-0014 section 3, high-risk
+ * round gate). `createRun` also accepts `eventSchemaVersion: 3`.
+ * `publishRoundEvidence` is the only way to record `round_ready`;
+ * `appendEvent` refuses it (`round_publication_required`). Under the lock,
+ * for a version 3 run awaiting approval of round n whose fresh verified
+ * read still has the caller's basis anchor, it builds the canonical round
+ * instructions from the plan file (round 0; its bytes must hash to the
+ * bound plan digest) or from the supplied repair text and the recorded,
+ * approved previous round (n >= 1), computes the changes digest from the
+ * supplied inventory and diff, and encodes the evidence record. It creates
+ * `round-<n>.canonical.json` and `round-<n>.evidence.json` exclusively
+ * (`0600`) in the verified run directory, or reuses identical safe files an
+ * earlier attempt left, reads each back, fsyncs both and the directory,
+ * rechecks the lock and anchor, and appends `round_ready` with the ordinary
+ * write. A failed append is classified from one fresh locked read; nothing
+ * is retried or repaired. `readRoundForDecision` (locked) and
+ * `inspectRoundById` (lock-free, diagnostic) return a round only after its
+ * files verify against the anchored evidence (`round-artifacts.ts`) and a
+ * second verified read shows the same anchor. `recordRoundApproval` appends
+ * a version 3 `round_approved`, whose digests the encoder binds to the
+ * round's evidence, only while the caller's basis anchor holds.
  *
  * Refusals carry fixed codes and reasons only: never paths or content.
  */
@@ -176,10 +199,12 @@ import { isBudgetEventType } from './budget-record.ts';
 import {
   BUDGET_EVENT_SCHEMA_VERSION,
   EVENT_SCHEMA_VERSION,
+  ROUND_EVENT_SCHEMA_VERSION,
   RUN_RECORD_LIMITS,
   encodeGenesis,
   encodeNext,
   eventSchemaVersionFor,
+  roundEvidenceFor,
   verifyRunRecord,
   type EncodeRefusal,
   type EncodeResult,
@@ -190,9 +215,23 @@ import {
   type RunRecordReason,
   type VerifiedRun,
 } from './run-record.ts';
-import type { RunState } from './lifecycle.ts';
+import { MAX_REPAIR_ROUNDS, type RunState } from './lifecycle.ts';
 import { MAX_PLAN_BYTES, validatePlan, type Plan } from './plan.ts';
 import { acceptPlanBytes } from './plan-json.ts';
+import {
+  roundFileNames,
+  verifyRoundArtifacts,
+  type RoundArtifactReason,
+  type VerifiedRoundArtifacts,
+} from './round-artifacts.ts';
+import {
+  ROUND_EVIDENCE_LIMITS,
+  computeChangesDigest,
+  encodeRoundEvidence,
+  encodeRoundInstructions,
+  type InstructionSource,
+  type RoundEvidenceReason,
+} from './round-evidence.ts';
 import { MAX_TASK_ID_LENGTH, type Risk } from './task-note.ts';
 
 /** File operations the store performs, on top of the read-only boundary. */
@@ -243,6 +282,8 @@ export const STORE_CODES = Object.freeze([
   'options_invalid',
   /** `appendEvent` was given a budget event; only `appendBudgetEvent` records it. */
   'budget_append_required',
+  /** `appendEvent` was given `round_ready`; only `publishRoundEvidence` records it. */
+  'round_publication_required',
 ] as const);
 export type StoreCode = (typeof STORE_CODES)[number];
 
@@ -260,6 +301,8 @@ export const STORE_REASONS = Object.freeze([
   'plan_invalid',
   /** Plan file bytes with the recorded digest that are not canonical. */
   'plan_not_canonical',
+  /** A recorded `round_ready` whose round files no longer hold its bytes. */
+  'round_file_changed',
 ] as const);
 export type StoreReason = (typeof STORE_REASONS)[number] | RunRecordReason;
 
@@ -622,11 +665,11 @@ export function createRun(
   }
   // Version 1 keeps the exact call it had before the opt-in existed.
   const encoded =
-    version === BUDGET_EVENT_SCHEMA_VERSION
-      ? encodeGenesis(supplied as unknown as RunGenesis, at, undefined, {
-          eventSchemaVersion: BUDGET_EVENT_SCHEMA_VERSION,
-        })
-      : encodeGenesis(supplied as unknown as RunGenesis, at);
+    version === EVENT_SCHEMA_VERSION
+      ? encodeGenesis(supplied as unknown as RunGenesis, at)
+      : encodeGenesis(supplied as unknown as RunGenesis, at, undefined, {
+          eventSchemaVersion: version,
+        });
   if (!encoded.ok) {
     return { ok: false, code: 'encode_refused', reason: encoded.reason };
   }
@@ -695,6 +738,9 @@ export function appendEvent(
   }
   if (supplied.type === 'budget' || isBudgetEventType(supplied.type)) {
     return refuse('budget_append_required');
+  }
+  if (supplied.type === 'round_ready') {
+    return refuse('round_publication_required');
   }
   const ls = LOCKS.get(lock);
   if (ls === undefined || !ls.live) {
@@ -1098,11 +1144,39 @@ function readPlanBytes(
   taskId: string,
   runId: string,
 ): { readonly ok: true; readonly bytes: Uint8Array } | PlanFileReadRefusal {
+  const read = readRunFile(st, taskId, runId, PLAN_NAME, MAX_PLAN_BYTES);
+  if (read.ok || !('kind' in read)) {
+    return read;
+  }
+  return read.kind === 'missing'
+    ? { ok: false, code: 'plan_file_missing' }
+    : { ok: false, code: 'plan_file_unsafe', reason: read.reason };
+}
+
+type RunFileRead =
+  | { readonly ok: true; readonly bytes: Uint8Array }
+  | StoreRefusal
+  | { readonly ok: false; readonly kind: 'missing' }
+  | { readonly ok: false; readonly kind: 'unsafe'; readonly reason: PlanFileReason };
+
+/**
+ * A file `name` in the run directory as it is now: the bounded, owner-only,
+ * no-follow read of a single-link regular file of at most `maxBytes`, which
+ * must keep its identity, size and modification time, in run directories
+ * that keep theirs. Takes and checks no lock; may throw.
+ */
+function readRunFile(
+  st: StoreState,
+  taskId: string,
+  runId: string,
+  name: string,
+  maxBytes: number,
+): RunFileRead {
   const { fs, uid } = st;
   const runsDir = join(st.root, 'runs');
   const taskDir = join(runsDir, taskId);
   const runDir = join(taskDir, runId);
-  const planPath = join(runDir, PLAN_NAME);
+  const path = join(runDir, name);
   const dirs = [runsDir, taskDir, runDir];
   const identities: string[] = [];
   for (const dir of dirs) {
@@ -1115,32 +1189,28 @@ function readPlanBytes(
     }
     identities.push(info.identity);
   }
-  const info = fs.lstat(planPath);
+  const info = fs.lstat(path);
   if (info === undefined) {
-    return { ok: false, code: 'plan_file_missing' };
+    return { ok: false, kind: 'missing' };
   }
-  const unsafe = planFileProblem(info, uid);
+  const unsafe = fileProblem(info, uid, maxBytes);
   if (unsafe !== undefined) {
-    return { ok: false, code: 'plan_file_unsafe', reason: unsafe };
+    return { ok: false, kind: 'unsafe', reason: unsafe };
   }
-  const read = readBounded(fs, planPath, {
-    expected: info,
-    maxBytes: MAX_PLAN_BYTES,
-    ownerOnly: { uid },
-  });
+  const read = readBounded(fs, path, { expected: info, maxBytes, ownerOnly: { uid } });
   if (!read.ok) {
-    return { ok: false, code: 'plan_file_unsafe', reason: PLAN_READ_REASONS[read.code] };
+    return { ok: false, kind: 'unsafe', reason: PLAN_READ_REASONS[read.code] };
   }
-  const now = fs.lstat(planPath);
+  const now = fs.lstat(path);
   if (
     now === undefined ||
-    planFileProblem(now, uid) !== undefined ||
+    fileProblem(now, uid, maxBytes) !== undefined ||
     now.identity !== info.identity ||
     now.size !== info.size ||
     now.mtime !== info.mtime ||
     dirs.some((dir, i) => fs.lstat(dir)?.identity !== identities[i])
   ) {
-    return { ok: false, code: 'plan_file_unsafe', reason: 'changed_during_read' };
+    return { ok: false, kind: 'unsafe', reason: 'changed_during_read' };
   }
   return { ok: true, bytes: read.bytes };
 }
@@ -1366,7 +1436,8 @@ export function appendBudgetEvent(
   if (!matchesBasis(fresh.run, expected)) {
     return { ok: false, code: 'anchor_moved' };
   }
-  if (eventSchemaVersionFor(fresh.run) !== BUDGET_EVENT_SCHEMA_VERSION) {
+  // Versions 2 and 3 admit budget events; version 1 does not.
+  if (eventSchemaVersionFor(fresh.run) === EVENT_SCHEMA_VERSION) {
     return { ok: false, code: 'version_mismatch' };
   }
   // The exact event, state and next anchor, before anything is written.
@@ -1477,7 +1548,8 @@ function snapshotBudgetEvent(event: unknown): Readonly<Record<string, unknown>> 
  * The event schema version that `createRun` options select, reading the one
  * allowed own data property once; `undefined` for anything else. Omitted
  * options and an empty plain object are version 1. A non-plain object, a
- * getter, a symbol or any other key, or a value other than 1 or 2 is refused.
+ * getter, a symbol or any other key, or a value other than 1, 2 or 3 is
+ * refused.
  */
 function snapshotCreateOptions(options: unknown): EventSchemaVersion | undefined {
   if (options === undefined) {
@@ -1503,7 +1575,9 @@ function snapshotCreateOptions(options: unknown): EventSchemaVersion | undefined
       return undefined;
     }
     const chosen: unknown = field.value;
-    return chosen === EVENT_SCHEMA_VERSION || chosen === BUDGET_EVENT_SCHEMA_VERSION
+    return chosen === EVENT_SCHEMA_VERSION ||
+      chosen === BUDGET_EVENT_SCHEMA_VERSION ||
+      chosen === ROUND_EVENT_SCHEMA_VERSION
       ? chosen
       : undefined;
   } catch {
@@ -1511,8 +1585,8 @@ function snapshotCreateOptions(options: unknown): EventSchemaVersion | undefined
   }
 }
 
-/** Why a plan file's metadata rules it out, if it does. */
-function planFileProblem(info: FileInfo, uid: number): PlanFileReason | undefined {
+/** Why a run file's metadata rules it out, if it does. */
+function fileProblem(info: FileInfo, uid: number, maxBytes: number): PlanFileReason | undefined {
   if (info.kind !== 'file') {
     return 'not_regular';
   }
@@ -1522,7 +1596,7 @@ function planFileProblem(info: FileInfo, uid: number): PlanFileReason | undefine
   if (!isOwnerOnly(info, uid)) {
     return 'permissions';
   }
-  return info.size > MAX_PLAN_BYTES ? 'too_large' : undefined;
+  return info.size > maxBytes ? 'too_large' : undefined;
 }
 
 /** The directory's names in sorted order, or `undefined` above the bound. */
@@ -1895,6 +1969,783 @@ function inspectionOf(run: VerifiedRun): RunInspection {
 }
 
 // ---------------------------------------------------------------------------
+// Round evidence (event schema version 3)
+// ---------------------------------------------------------------------------
+
+/** What a round publication takes beside the verified record. */
+export interface RoundPublicationInput {
+  /** Repair rounds only: the repair instruction text, UTF-8 bytes. */
+  readonly repairText?: Uint8Array | undefined;
+  /** The worktree inventory entries now, as `validateInventory` takes them. */
+  readonly inventory: unknown;
+  /** The diff bytes now: opaque, possibly empty. */
+  readonly diff: Uint8Array;
+}
+
+/** Why a round publication is refused or not known to have happened. */
+export const ROUND_PUBLISH_CODES = Object.freeze([
+  /** The run is not an event schema version 3 run. */
+  'version_mismatch',
+  /** The run is not awaiting approval of a round. */
+  'not_awaiting_round',
+  /** Repair text for round 0, none for a repair round, or malformed input. */
+  'input_invalid',
+  /** The round evidence encoder refused the inputs. */
+  'evidence_refused',
+  /** The run's verified anchor is not the caller's basis anchor. */
+  'anchor_moved',
+  /** Other evidence is recorded for the round, or other bytes are at a round path. */
+  'round_conflict',
+  /** A file at a round path is unsafe or incomplete; it is kept. */
+  'round_file_unsafe',
+  /** A failure left the original anchor: `round_ready` was not recorded. */
+  'not_recorded',
+  /** The lock was lost, or the record unreadable, while classifying. */
+  'outcome_unknown',
+] as const);
+export type RoundPublishCode = (typeof ROUND_PUBLISH_CODES)[number];
+
+/** A recorded round: its evidence is anchored by a `round_ready` event. */
+export interface RoundPublication {
+  readonly kind: 'recorded' | 'already_recorded' | 'recorded_sync_unconfirmed';
+  readonly run: VerifiedRun;
+  readonly round: number;
+  readonly roundDigest: string;
+  readonly changesDigest: string;
+}
+
+export type RoundPublishRefusal =
+  | StoreRefusal
+  | {
+      readonly ok: false;
+      readonly code: Exclude<RoundPublishCode, 'round_file_unsafe' | 'evidence_refused'>;
+    }
+  | { readonly ok: false; readonly code: 'round_file_unsafe'; readonly reason: PlanFileReason }
+  | { readonly ok: false; readonly code: 'evidence_refused'; readonly reason: RoundEvidenceReason }
+  | { readonly ok: false; readonly code: 'plan_file_missing' }
+  | { readonly ok: false; readonly code: 'plan_file_unsafe'; readonly reason: PlanFileReason };
+
+export type RoundPublishResult =
+  { readonly ok: true; readonly value: RoundPublication } | RoundPublishRefusal;
+
+/** Why a round's artifacts cannot be used, beside store refusals. */
+export const ROUND_READ_CODES = Object.freeze([
+  /** No `round_ready` is recorded for the round. */
+  'round_not_recorded',
+  /** A round file is absent. */
+  'round_file_missing',
+  /** A round file is unsafe to read. */
+  'round_file_unsafe',
+  /** The files do not verify against the recorded evidence. */
+  'round_artifacts_invalid',
+] as const);
+export type RoundReadCode = (typeof ROUND_READ_CODES)[number];
+
+export type RoundReadRefusal =
+  | StoreRefusal
+  | { readonly ok: false; readonly code: 'round_not_recorded' | 'round_file_missing' }
+  | { readonly ok: false; readonly code: 'round_file_unsafe'; readonly reason: PlanFileReason }
+  | {
+      readonly ok: false;
+      readonly code: 'round_artifacts_invalid';
+      readonly reason: RoundArtifactReason;
+    }
+  | { readonly ok: false; readonly code: 'plan_file_missing' }
+  | { readonly ok: false; readonly code: 'plan_file_unsafe'; readonly reason: PlanFileReason };
+
+/** A verified run together with its verified round artifacts. */
+export interface RoundRead {
+  readonly run: VerifiedRun;
+  readonly artifacts: VerifiedRoundArtifacts;
+}
+
+export type RoundReadResult = { readonly ok: true; readonly value: RoundRead } | RoundReadRefusal;
+
+/** A recorded `round_approved` event (version 3). */
+export interface RoundApprovalRecord {
+  readonly kind: 'recorded' | 'recorded_sync_unconfirmed';
+  readonly run: VerifiedRun;
+}
+
+export type RoundApprovalRecordResult =
+  | { readonly ok: true; readonly value: RoundApprovalRecord }
+  | StoreRefusal
+  | { readonly ok: false; readonly code: ApprovalRecordCode };
+
+/** A round whose files verified, with its run's lifecycle fields. */
+export interface RoundInspection {
+  readonly run: RunInspection;
+  readonly artifacts: VerifiedRoundArtifacts;
+}
+
+/**
+ * Publishes the evidence of the pending high-risk round of a version 3 run
+ * and records `round_ready` (see the module comment). `basis` is the
+ * caller's verified read under this lock; the fresh read must still have its
+ * anchor. Round 0's instructions are built from the plan file, which must
+ * hash to the bound plan digest; a repair round's from `repairText` and the
+ * recorded digest of the previous, approved round. The changes digest is
+ * computed from `inventory` and `diff`. Nothing is taken from the caller as
+ * a digest. A retry is a new, explicit call.
+ */
+export function publishRoundEvidence(
+  lock: TaskLock,
+  basis: VerifiedRun,
+  input: RoundPublicationInput,
+  at: string,
+): RoundPublishResult {
+  const expected = snapshotBasis(basis);
+  if (expected === undefined) {
+    return refuse('invalid_id');
+  }
+  const supplied = snapshotRoundInput(input);
+  if (supplied === undefined) {
+    return roundRefusal('input_invalid');
+  }
+  const ls = LOCKS.get(lock);
+  if (ls === undefined || !ls.live) {
+    return refuse('lock_lost');
+  }
+  if (expected.taskId !== ls.taskId) {
+    return refuse('task_mismatch');
+  }
+  const st = ls.store;
+  const { fs, uid } = st;
+  const runDir = join(st.root, 'runs', ls.taskId, expected.runId);
+
+  // The decision read. Nothing is written before it.
+  let fresh: Verified;
+  try {
+    if (!confirmLock(ls)) {
+      return refuse('lock_lost');
+    }
+    if (!rootStillSafe(st)) {
+      return refuse('store_invalid');
+    }
+    const read = readVerified(st, ls.taskId, expected.runId);
+    if (!read.ok) {
+      return read;
+    }
+    fresh = read.value;
+    if (!confirmLock(ls)) {
+      return refuse('lock_lost');
+    }
+  } catch {
+    return inconsistent('unreadable');
+  }
+  const { run } = fresh;
+  if (!matchesBasis(run, expected)) {
+    return roundRefusal('anchor_moved');
+  }
+  if (eventSchemaVersionFor(run) !== ROUND_EVENT_SCHEMA_VERSION) {
+    return roundRefusal('version_mismatch');
+  }
+  const binding = run.binding;
+  const { state, round } = run.position;
+  if (state !== 'awaiting_round_approval' || binding === undefined) {
+    return roundRefusal('not_awaiting_round');
+  }
+  if ((round === 0) !== (supplied.repairText === undefined)) {
+    return roundRefusal('input_invalid');
+  }
+  const recorded = roundEvidenceFor(run);
+  const context = Object.freeze({
+    runId: expected.runId,
+    round,
+    planDigest: binding.planDigest,
+    taskInputDigest: binding.taskInputDigest,
+  });
+
+  // The expected bytes, from the verified record and the plan file only.
+  let source: InstructionSource;
+  try {
+    if (round === 0) {
+      const plan = readPlanBytes(st, ls.taskId, expected.runId);
+      if (!plan.ok) {
+        return plan;
+      }
+      if (sha256(plan.bytes) !== binding.planDigest) {
+        return inconsistent('plan_file_changed');
+      }
+      source = { kind: 'plan', planBytes: plan.bytes };
+    } else {
+      const previous = recorded.find((item) => item.round === round - 1);
+      if (previous === undefined || !previous.approved || supplied.repairText === undefined) {
+        return inconsistent('round_evidence_inconsistent');
+      }
+      source = {
+        kind: 'repair',
+        repairBytes: supplied.repairText,
+        previousRoundDigest: previous.roundDigest,
+      };
+    }
+    if (!confirmLock(ls)) {
+      return refuse('lock_lost');
+    }
+  } catch {
+    return inconsistent('unreadable');
+  }
+  const instructions = encodeRoundInstructions(context, source);
+  if (!instructions.ok) {
+    return evidenceRefused(instructions.reason);
+  }
+  const changes = computeChangesDigest(supplied.inventory, supplied.diff);
+  if (!changes.ok) {
+    return evidenceRefused(changes.reason);
+  }
+  const roundDigest = instructions.value.digest;
+  const changesDigest = changes.value.digest;
+  const evidence = encodeRoundEvidence({ ...context, roundDigest, changesDigest });
+  if (!evidence.ok) {
+    return evidenceRefused(evidence.reason);
+  }
+  const names = roundFileNames(round);
+  const files: readonly RoundFile[] = [
+    {
+      path: join(runDir, names.instructions),
+      want: { bytes: instructions.value.bytes(), digest: roundDigest },
+      maxBytes: ROUND_EVIDENCE_LIMITS.maxInstructionBytes,
+    },
+    {
+      path: join(runDir, names.evidence),
+      want: { bytes: evidence.value.bytes(), digest: evidence.value.digest },
+      maxBytes: ROUND_EVIDENCE_LIMITS.maxEvidenceBytes,
+    },
+  ];
+
+  const existing = recorded.find((item) => item.round === round);
+  if (existing !== undefined) {
+    // Already recorded: the same evidence must be recorded and on disk.
+    if (existing.roundDigest !== roundDigest || existing.changesDigest !== changesDigest) {
+      return roundRefusal('round_conflict');
+    }
+    let identical: boolean;
+    try {
+      identical = files.every(
+        (file) =>
+          inspectExactFile(fs, file.path, uid, file.want, file.maxBytes).kind === 'identical',
+      );
+      if (!confirmLock(ls)) {
+        return refuse('lock_lost');
+      }
+    } catch {
+      return inconsistent('round_file_changed');
+    }
+    return identical
+      ? roundPublished('already_recorded', run, round, roundDigest, changesDigest)
+      : inconsistent('round_file_changed');
+  }
+
+  // The exact event, state and next anchor, before anything is written.
+  const encoded = encodeNext(run, { type: 'round_ready', round, roundDigest, changesDigest }, at);
+  if (!encoded.ok) {
+    return { ok: false, code: 'encode_refused', reason: encoded.reason };
+  }
+  const original = run.anchor;
+  const next = encoded.run.anchor;
+  const classify = (): RoundPublishResult =>
+    classifyRoundPublication(ls, expected.runId, round, files, {
+      original,
+      next,
+      roundDigest,
+      changesDigest,
+    });
+  try {
+    for (const file of files) {
+      let created = false;
+      if (fs.lstat(file.path) === undefined) {
+        if (!confirmLock(ls)) {
+          return refuse('lock_lost');
+        }
+        if (!rootStillSafe(st)) {
+          return refuse('store_invalid');
+        }
+        // The file goes only into the directory the record was verified in.
+        if (!sameDirectory(fs, runDir, fresh.runDirIdentity, uid)) {
+          return inconsistent('changed_during_read');
+        }
+        created = createPlanFile(fs, file.path, file.want.bytes, uid);
+      }
+      const check = inspectExactFile(fs, file.path, uid, file.want, file.maxBytes);
+      if (!sameDirectory(fs, runDir, fresh.runDirIdentity, uid)) {
+        return inconsistent('changed_during_read');
+      }
+      if (check.kind !== 'identical') {
+        return created && (check.kind === 'missing' || check.kind === 'conflict')
+          ? roundFileUnsafe('changed_during_read')
+          : roundFileRefusal(check);
+      }
+      // New or reused, the verified file is synced before the event names it.
+      syncPlanFile(fs, file.path, check.identity, uid);
+    }
+    syncDirectory(fs, runDir);
+
+    // The lock and the original anchor are rechecked before the append.
+    if (!confirmLock(ls)) {
+      return refuse('lock_lost');
+    }
+    if (!rootStillSafe(st)) {
+      return refuse('store_invalid');
+    }
+    const again = readVerified(st, ls.taskId, expected.runId);
+    if (!again.ok) {
+      return again;
+    }
+    if (again.value.runDirIdentity !== fresh.runDirIdentity) {
+      return inconsistent('changed_during_read');
+    }
+    if (!sameAnchor(again.value.run.anchor, original)) {
+      return roundRefusal('anchor_moved');
+    }
+    if (!confirmLock(ls)) {
+      return refuse('lock_lost');
+    }
+    if (!rootStillSafe(st)) {
+      return refuse('store_invalid');
+    }
+    const written = writeEvent(fs, uid, runDir, again.value, encoded.line, encoded.state);
+    if (written !== 'written') {
+      return classify();
+    }
+  } catch {
+    return classify();
+  }
+  return roundPublished('recorded', encoded.run, round, roundDigest, changesDigest);
+}
+
+/**
+ * Reads and verifies a run and the artifacts of its round `round` under the
+ * task's lock, for decisions (`approve-round`). The files must verify
+ * against the evidence the record anchors (`verifyRoundArtifacts`).
+ */
+export function readRoundForDecision(
+  lock: TaskLock,
+  runId: string,
+  round: number,
+): RoundReadResult {
+  if (!isRunId(runId) || !isRoundNumber(round)) {
+    return refuse('invalid_id');
+  }
+  const ls = LOCKS.get(lock);
+  if (ls === undefined || !ls.live) {
+    return refuse('lock_lost');
+  }
+  const st = ls.store;
+  try {
+    if (!confirmLock(ls)) {
+      return refuse('lock_lost');
+    }
+    if (!rootStillSafe(st)) {
+      return refuse('store_invalid');
+    }
+    const read = readVerified(st, ls.taskId, runId);
+    if (!read.ok) {
+      return read;
+    }
+    const checked = readRoundArtifacts(st, ls.taskId, read.value.run, round);
+    if (!checked.ok) {
+      return checked;
+    }
+    const again = readVerified(st, ls.taskId, runId);
+    if (!again.ok) {
+      return again;
+    }
+    if (
+      again.value.eventsIdentity !== read.value.eventsIdentity ||
+      !sameAnchor(again.value.run.anchor, read.value.run.anchor)
+    ) {
+      return inconsistent('changed_during_read');
+    }
+    // Evidence is returned only if the lock is still this command's.
+    if (!confirmLock(ls)) {
+      return refuse('lock_lost');
+    }
+    return { ok: true, value: Object.freeze({ run: read.value.run, artifacts: checked.value }) };
+  } catch {
+    return inconsistent('unreadable');
+  }
+}
+
+/**
+ * Locates `runId` and returns round `round`'s instructions and digests only
+ * after its files verify against the evidence the record anchors and a
+ * second verified read shows the same anchor. Takes no lock and writes
+ * nothing. Diagnostic only, like `inspectPlanById`.
+ */
+export function inspectRoundById(
+  store: RunStore,
+  runId: string,
+  round: number,
+): InspectionResult<RoundInspection> | RoundReadRefusal {
+  if (!isRunId(runId) || !isRoundNumber(round)) {
+    return refuse('invalid_id');
+  }
+  const st = STORES.get(store);
+  if (st === undefined) {
+    return refuse('store_invalid');
+  }
+  try {
+    if (!rootStillSafe(st)) {
+      return refuse('store_invalid');
+    }
+    const located = locateRun(st, runId);
+    if (!located.ok) {
+      return located;
+    }
+    const first = readLocated(st, located.value, runId);
+    if (!first.ok) {
+      return first;
+    }
+    const checked = readRoundArtifacts(st, located.value.taskId, first.value.run, round);
+    if (!checked.ok) {
+      return checked;
+    }
+    const second = readLocated(st, located.value, runId);
+    if (!second.ok) {
+      return second;
+    }
+    if (
+      second.value.eventsIdentity !== first.value.eventsIdentity ||
+      !sameAnchor(second.value.run.anchor, first.value.run.anchor) ||
+      second.value.run.eventCount !== first.value.run.eventCount
+    ) {
+      return inconsistent('changed_during_read');
+    }
+    if (!rootStillSafe(st)) {
+      return refuse('store_invalid');
+    }
+    return {
+      ok: true,
+      value: Object.freeze({ run: inspectionOf(second.value.run), artifacts: checked.value }),
+    };
+  } catch {
+    return inconsistent('unreadable');
+  }
+}
+
+/**
+ * Appends a version 3 `round_approved` event under the lock, only while the
+ * run's fresh verified read still has `basis`'s anchor. The encoder requires
+ * the event's digests to equal the round's recorded evidence. Encoded once,
+ * with the exact next anchor, before anything is written. Never retries.
+ */
+export function recordRoundApproval(
+  lock: TaskLock,
+  basis: VerifiedRun,
+  event: Extract<RecordEvent, { readonly type: 'round_approved'; readonly roundDigest: string }>,
+  at: string,
+): RoundApprovalRecordResult {
+  const expected = snapshotBasis(basis);
+  if (expected === undefined) {
+    return refuse('invalid_id');
+  }
+  let frozen: Readonly<Record<string, unknown>> | undefined;
+  try {
+    frozen = snapshotFields(event);
+  } catch {
+    frozen = undefined;
+  }
+  if (frozen?.type !== 'round_approved') {
+    return { ok: false, code: 'encode_refused', reason: 'bad_event' };
+  }
+  const ls = LOCKS.get(lock);
+  if (ls === undefined || !ls.live) {
+    return refuse('lock_lost');
+  }
+  if (expected.taskId !== ls.taskId) {
+    return refuse('task_mismatch');
+  }
+  const st = ls.store;
+  const { fs, uid } = st;
+  const runDir = join(st.root, 'runs', ls.taskId, expected.runId);
+  let fresh: Verified;
+  try {
+    if (!confirmLock(ls)) {
+      return refuse('lock_lost');
+    }
+    if (!rootStillSafe(st)) {
+      return refuse('store_invalid');
+    }
+    const read = readVerified(st, ls.taskId, expected.runId);
+    if (!read.ok) {
+      return read;
+    }
+    fresh = read.value;
+  } catch {
+    return inconsistent('unreadable');
+  }
+  if (!matchesBasis(fresh.run, expected)) {
+    return { ok: false, code: 'anchor_moved' };
+  }
+  if (eventSchemaVersionFor(fresh.run) !== ROUND_EVENT_SCHEMA_VERSION) {
+    return { ok: false, code: 'encode_refused', reason: 'bad_event' };
+  }
+  const encoded = encodeNext(fresh.run, frozen as unknown as RecordEvent, at);
+  if (!encoded.ok) {
+    return { ok: false, code: 'encode_refused', reason: encoded.reason };
+  }
+  const original = fresh.run.anchor;
+  const next = encoded.run.anchor;
+  const round = frozen.round;
+  const classify = (): RoundApprovalRecordResult => {
+    const read = classifyRead(ls, expected.runId);
+    if (!read.ok) {
+      return read;
+    }
+    const { run } = read.value;
+    if (sameAnchor(run.anchor, next)) {
+      const bound = roundEvidenceFor(run).find((item) => item.round === round);
+      return bound?.approved === true &&
+        bound.roundDigest === frozen.roundDigest &&
+        bound.changesDigest === frozen.changesDigest
+        ? { ok: true, value: Object.freeze({ kind: 'recorded_sync_unconfirmed', run }) }
+        : inconsistent('round_evidence_inconsistent');
+    }
+    return sameAnchor(run.anchor, original)
+      ? { ok: false, code: 'not_recorded' }
+      : { ok: false, code: 'anchor_moved' };
+  };
+  try {
+    if (!confirmLock(ls)) {
+      return refuse('lock_lost');
+    }
+    if (!rootStillSafe(st)) {
+      return refuse('store_invalid');
+    }
+    const written = writeEvent(fs, uid, runDir, fresh, encoded.line, encoded.state);
+    if (written !== 'written') {
+      return classify();
+    }
+  } catch {
+    return classify();
+  }
+  return { ok: true, value: Object.freeze({ kind: 'recorded', run: encoded.run }) };
+}
+
+/** One round file to create or check: its path, expected bytes and bound. */
+interface RoundFile {
+  readonly path: string;
+  readonly want: PlanBytes;
+  readonly maxBytes: number;
+}
+
+/**
+ * Reads and verifies round `round`'s files (and, for round 0, the plan file)
+ * for `run`, which was read from the same task directory. Takes and checks
+ * no lock; may throw.
+ */
+function readRoundArtifacts(
+  st: StoreState,
+  taskId: string,
+  run: VerifiedRun,
+  round: number,
+): { readonly ok: true; readonly value: VerifiedRoundArtifacts } | RoundReadRefusal {
+  if (!roundEvidenceFor(run).some((item) => item.round === round)) {
+    return { ok: false, code: 'round_not_recorded' };
+  }
+  const runId = run.genesis.runId;
+  const names = roundFileNames(round);
+  const instructions = readRunFile(
+    st,
+    taskId,
+    runId,
+    names.instructions,
+    ROUND_EVIDENCE_LIMITS.maxInstructionBytes,
+  );
+  if (!instructions.ok) {
+    return roundReadRefusal(instructions);
+  }
+  const evidence = readRunFile(
+    st,
+    taskId,
+    runId,
+    names.evidence,
+    ROUND_EVIDENCE_LIMITS.maxEvidenceBytes,
+  );
+  if (!evidence.ok) {
+    return roundReadRefusal(evidence);
+  }
+  let plan: Uint8Array | undefined;
+  if (round === 0) {
+    const read = readPlanBytes(st, taskId, runId);
+    if (!read.ok) {
+      return read;
+    }
+    plan = read.bytes;
+  }
+  const verified = verifyRoundArtifacts(run, round, {
+    instructions: instructions.bytes,
+    evidence: evidence.bytes,
+    plan,
+  });
+  return verified.ok
+    ? verified
+    : { ok: false, code: 'round_artifacts_invalid', reason: verified.reason };
+}
+
+function roundReadRefusal(read: Exclude<RunFileRead, { readonly ok: true }>): RoundReadRefusal {
+  if ('kind' in read) {
+    return read.kind === 'missing'
+      ? { ok: false, code: 'round_file_missing' }
+      : { ok: false, code: 'round_file_unsafe', reason: read.reason };
+  }
+  return read;
+}
+
+/** One fresh locked read, for classifying a failed append. */
+function classifyRead(
+  ls: LockState,
+  runId: string,
+): StoreResult<Verified> | { readonly ok: false; readonly code: 'outcome_unknown' } {
+  const st = ls.store;
+  let read: StoreResult<Verified>;
+  try {
+    if (!confirmLock(ls) || !rootStillSafe(st)) {
+      return { ok: false, code: 'outcome_unknown' };
+    }
+    read = readVerified(st, ls.taskId, runId);
+    if (!confirmLock(ls)) {
+      return { ok: false, code: 'outcome_unknown' };
+    }
+  } catch {
+    return { ok: false, code: 'outcome_unknown' };
+  }
+  if (!read.ok) {
+    return read.code === 'run_record_inconsistent' && read.reason !== 'unreadable'
+      ? read
+      : { ok: false, code: 'outcome_unknown' };
+  }
+  return read;
+}
+
+/**
+ * After a failed round publication, classifies the outcome from one fresh
+ * locked read. Never retries, writes or repairs.
+ */
+function classifyRoundPublication(
+  ls: LockState,
+  runId: string,
+  round: number,
+  files: readonly RoundFile[],
+  expected: {
+    readonly original: RunAnchor;
+    readonly next: RunAnchor;
+    readonly roundDigest: string;
+    readonly changesDigest: string;
+  },
+): RoundPublishResult {
+  const read = classifyRead(ls, runId);
+  if (!read.ok) {
+    return read;
+  }
+  const { run } = read.value;
+  if (sameAnchor(run.anchor, expected.next)) {
+    const st = ls.store;
+    let identical: boolean;
+    try {
+      identical = files.every(
+        (file) =>
+          inspectExactFile(st.fs, file.path, st.uid, file.want, file.maxBytes).kind === 'identical',
+      );
+    } catch {
+      identical = false;
+    }
+    const bound = roundEvidenceFor(run).find((item) => item.round === round);
+    return identical &&
+      bound?.roundDigest === expected.roundDigest &&
+      bound.changesDigest === expected.changesDigest
+      ? roundPublished(
+          'recorded_sync_unconfirmed',
+          run,
+          round,
+          expected.roundDigest,
+          expected.changesDigest,
+        )
+      : inconsistent('round_file_changed');
+  }
+  return sameAnchor(run.anchor, expected.original)
+    ? roundRefusal('not_recorded')
+    : roundRefusal('anchor_moved');
+}
+
+/** One read of each round input field; byte inputs are copied. */
+function snapshotRoundInput(input: unknown):
+  | {
+      readonly repairText: Uint8Array | undefined;
+      readonly inventory: unknown;
+      readonly diff: Uint8Array;
+    }
+  | undefined {
+  try {
+    const fields = snapshotFields(input);
+    if (fields === undefined) {
+      return undefined;
+    }
+    const keys = Object.keys(fields);
+    if (keys.some((key) => key !== 'repairText' && key !== 'inventory' && key !== 'diff')) {
+      return undefined;
+    }
+    const { repairText, inventory, diff } = fields;
+    if (!(diff instanceof Uint8Array)) {
+      return undefined;
+    }
+    if (repairText !== undefined && !(repairText instanceof Uint8Array)) {
+      return undefined;
+    }
+    return Object.freeze({
+      repairText: repairText === undefined ? undefined : new Uint8Array(repairText),
+      inventory,
+      diff: new Uint8Array(diff),
+    });
+  } catch {
+    return undefined;
+  }
+}
+
+function isRoundNumber(value: unknown): value is number {
+  return (
+    typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= MAX_REPAIR_ROUNDS
+  );
+}
+
+function roundPublished(
+  kind: RoundPublication['kind'],
+  run: VerifiedRun,
+  round: number,
+  roundDigest: string,
+  changesDigest: string,
+): RoundPublishResult {
+  return { ok: true, value: Object.freeze({ kind, run, round, roundDigest, changesDigest }) };
+}
+
+function roundRefusal(
+  code: Exclude<RoundPublishCode, 'round_file_unsafe' | 'evidence_refused'>,
+): RoundPublishRefusal {
+  return { ok: false, code };
+}
+
+function evidenceRefused(reason: RoundEvidenceReason): RoundPublishRefusal {
+  return { ok: false, code: 'evidence_refused', reason };
+}
+
+function roundFileUnsafe(reason: PlanFileReason): RoundPublishRefusal {
+  return { ok: false, code: 'round_file_unsafe', reason };
+}
+
+function roundFileRefusal(
+  file: Exclude<PlanFileCheck, { readonly kind: 'identical' }>,
+): RoundPublishRefusal {
+  switch (file.kind) {
+    case 'unsafe':
+      return roundFileUnsafe(file.reason);
+    case 'conflict':
+      return roundRefusal('round_conflict');
+    case 'missing':
+      return roundFileUnsafe('changed_during_read');
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Reading
 // ---------------------------------------------------------------------------
 
@@ -2135,6 +2986,21 @@ function inspectPlanFile(
   uid: number,
   want: PlanBytes,
 ): PlanFileCheck {
+  return inspectExactFile(fs, path, uid, want, MAX_PLAN_BYTES);
+}
+
+/**
+ * Reads `path` with the bounded, owner-only, no-follow read of at most
+ * `maxBytes` and compares it with the expected bytes. Never modifies
+ * anything.
+ */
+function inspectExactFile(
+  fs: RunStoreFs,
+  path: string,
+  uid: number,
+  want: PlanBytes,
+  maxBytes: number,
+): PlanFileCheck {
   const info = fs.lstat(path);
   if (info === undefined) {
     return { kind: 'missing' };
@@ -2148,12 +3014,12 @@ function inspectPlanFile(
   if (!isOwnerOnly(info, uid)) {
     return { kind: 'unsafe', reason: 'permissions' };
   }
-  if (info.size > MAX_PLAN_BYTES) {
+  if (info.size > maxBytes) {
     return { kind: 'unsafe', reason: 'too_large' };
   }
   const read = readBounded(fs, path, {
     expected: info,
-    maxBytes: MAX_PLAN_BYTES,
+    maxBytes,
     ownerOnly: { uid },
   });
   if (!read.ok) {

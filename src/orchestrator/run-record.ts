@@ -67,6 +67,30 @@
  * - Not enforced here (later slices): forcing settlement of outstanding
  *   attempts, and any store or command path that creates a version 2 run.
  *
+ * Event schema version 3 (opt-in, ADR-0014 section 3 high-risk round gate):
+ * - Selected only at genesis (`eventSchemaVersion: 3`). It is version 2 plus
+ *   the round evidence binding, the `run_blocked` lifecycle event and the
+ *   `summary_collision` annotation. Every version 2 rule (budget events,
+ *   refusal and pause pairing, the state matrix) applies unchanged.
+ * - `round_ready` `{changes_digest, round, round_digest}` records the
+ *   evidence of the pending high-risk round. It is accepted only in
+ *   `awaiting_round_approval` at that round, once per round, and for a
+ *   repair round only after the previous round's evidence was approved. It
+ *   never changes the position.
+ * - `round_approved` carries `{changes_digest, round, round_digest}`, which
+ *   must equal that round's `round_ready`; the lifecycle rules are
+ *   unchanged. A version 3 approval is therefore bound to the exact round
+ *   digest and changes digest recorded for that round, and one approval
+ *   covers one round only. In versions 1 and 2 `round_approved` keeps its
+ *   `{round}` payload and stays ordering evidence only.
+ * - `run_blocked` `{reason}` (lifecycle `BLOCK_REASONS`) blocks from any
+ *   active state.
+ * - `summary_collision` `{}` records that the summary note already existed
+ *   (ADR-0014 section 12). It is accepted once, in any state, and never
+ *   changes the position.
+ * - A failed round binding is `round_evidence_inconsistent`. While a budget
+ *   pause is owed, a round or summary event is `budget_inconsistent`.
+ *
  * `verifyRunRecord` checks, in order: sizes; the log's genesis, framing,
  * UTF-8 and line limits; each line's strict parse and canonical form; the
  * envelope; sequence and previous hash; genesis and the caller's expected
@@ -76,9 +100,11 @@
  * `run_record_inconsistent` reason, never input text and never partial
  * evidence.
  *
- * Replayed `round_approved` events check round numbers and lifecycle
- * ordering only. They give no authority to start a high-risk round: that
- * needs the round-digest and inventory binding of a later slice.
+ * Replayed version 1 and 2 `round_approved` events check round numbers and
+ * lifecycle ordering only. They give no authority to start a high-risk
+ * round. Version 3 binds each approval to its round's recorded digests
+ * (`roundEvidenceFor`); whether those digests still match the files and the
+ * worktree is the caller's check (`round-approval.ts`).
  *
  * **Limit.** The hash chain and anchor make the record tamper-evident
  * against accidental truncation, torn writes and partial edits. They are
@@ -116,9 +142,12 @@ import { notePathProblem } from './validate-cli.ts';
 export const EVENT_SCHEMA_VERSION = 1;
 /** The opt-in event schema version that adds the budget event types. */
 export const BUDGET_EVENT_SCHEMA_VERSION = 2;
+/** The opt-in event schema version that adds the round evidence binding. */
+export const ROUND_EVENT_SCHEMA_VERSION = 3;
 export const EVENT_SCHEMA_VERSIONS = Object.freeze([
   EVENT_SCHEMA_VERSION,
   BUDGET_EVENT_SCHEMA_VERSION,
+  ROUND_EVENT_SCHEMA_VERSION,
 ] as const);
 export type EventSchemaVersion = (typeof EVENT_SCHEMA_VERSIONS)[number];
 /** Unchanged by version 2: the state shape is the same. */
@@ -162,6 +191,8 @@ export const RUN_RECORD_REASONS = Object.freeze([
   'state_mismatch',
   /** Version 2 only: a budget payload or its ledger replay failed. */
   'budget_inconsistent',
+  /** Version 3 only: a round event does not match the recorded round evidence. */
+  'round_evidence_inconsistent',
 ] as const);
 export type RunRecordReason = (typeof RUN_RECORD_REASONS)[number];
 
@@ -176,6 +207,8 @@ export const ENCODE_REFUSALS = Object.freeze([
   'too_large',
   /** Version 2 only: the budget record is invalid or the ledger refuses it. */
   'budget_inconsistent',
+  /** Version 3 only: the round event does not match the recorded evidence. */
+  'round_evidence_inconsistent',
 ] as const);
 export type EncodeRefusal = (typeof ENCODE_REFUSALS)[number];
 
@@ -240,7 +273,31 @@ export type RecordEvent =
   | { readonly type: 'plan_ready'; readonly planDigest: string }
   | { readonly type: 'plan_approved'; readonly binding: ApprovalBinding }
   | { readonly type: 'budget'; readonly record: BudgetRecord }
+  | {
+      /** Version 3 only. */
+      readonly type: 'round_ready';
+      readonly round: number;
+      readonly roundDigest: string;
+      readonly changesDigest: string;
+    }
+  | {
+      /** Version 3 form of `round_approved`. */
+      readonly type: 'round_approved';
+      readonly round: number;
+      readonly roundDigest: string;
+      readonly changesDigest: string;
+    }
+  | { readonly type: 'summary_collision' }
   | Exclude<RunEvent, { readonly type: 'plan_ready' } | { readonly type: 'plan_approved' }>;
+
+/** Version 3: the evidence recorded for one high-risk round. Frozen. */
+export interface RecordedRoundEvidence {
+  readonly round: number;
+  readonly roundDigest: string;
+  readonly changesDigest: string;
+  /** Whether a bound `round_approved` for this round follows it. */
+  readonly approved: boolean;
+}
 
 /** Options fixed at genesis for the run's whole life. */
 export interface GenesisOptions {
@@ -295,6 +352,8 @@ const GENESIS_KEYS = [
   'task_path',
 ];
 const BINDING_KEYS = ['base_commit', 'plan_digest', 'run_id', 'task_input_digest', 'task_path'];
+/** Version 3 `round_ready` and `round_approved` payload keys. */
+const ROUND_EVIDENCE_KEYS = ['changes_digest', 'round', 'round_digest'];
 /** Lifecycle events whose payload is `{}`. */
 const BARE_TYPES: ReadonlySet<string> = new Set([
   'start_round',
@@ -326,6 +385,10 @@ interface RunMeta {
   readonly version: EventSchemaVersion;
   /** `undefined` for version 1. */
   readonly budget: RunBudgetEvidence | undefined;
+  /** Version 3: recorded round evidence in round order; empty otherwise. */
+  readonly rounds: readonly RecordedRoundEvidence[];
+  /** Version 3: whether `summary_collision` was recorded. */
+  readonly summaryCollision: boolean;
   /**
    * Version 2: the reason of a replayed `budget_refused` that the next event
    * must pause with; `undefined` when no pause is owed.
@@ -406,8 +469,17 @@ export function verifyRunRecord(
         if (applied !== undefined) {
           return inconsistent(applied);
         }
+      } else if (run.version === ROUND_EVENT_SCHEMA_VERSION && isAnnotationType(envelope.type)) {
+        const note = readAnnotation(envelope.type, envelope.payload);
+        if (note === undefined) {
+          return inconsistent('bad_envelope');
+        }
+        const applied = applyAnnotation(run, note);
+        if (applied !== undefined) {
+          return inconsistent(applied);
+        }
       } else {
-        const event = readWireEvent(envelope.type, envelope.payload);
+        const event = readWireEvent(envelope.type, envelope.payload, run.version);
         if (event === undefined) {
           return inconsistent('bad_envelope');
         }
@@ -500,7 +572,20 @@ export function encodeNext(
   if (isRecord(event) && event.type === 'budget') {
     return encodeBudgetNext(run, event, at, max);
   }
-  const wire = readRecordEventInput(event);
+  const version = metaOf(run).version;
+  if (isRecord(event) && isAnnotationType(event.type)) {
+    const note = version === ROUND_EVENT_SCHEMA_VERSION ? readAnnotationInput(event) : undefined;
+    if (note === undefined) {
+      return refused('bad_event');
+    }
+    const next = copyBuilder(run);
+    const applied = applyAnnotation(next, note);
+    if (applied !== undefined) {
+      return refused(applied);
+    }
+    return finishWrite(next, run.eventCount, run.anchor.hash, note.type, note.payload, at, max);
+  }
+  const wire = readRecordEventInput(event, version);
   if (wire === undefined) {
     return refused('bad_event');
   }
@@ -510,9 +595,7 @@ export function encodeNext(
   }
   const applied = applyEvent(next, wire);
   if (applied !== undefined) {
-    return refused(
-      applied === 'illegal_transition' ? 'illegal_transition' : 'binding_inconsistent',
-    );
+    return refused(applied);
   }
   return finishWrite(next, run.eventCount, run.anchor.hash, wire.type, wire.payload, at, max);
 }
@@ -595,6 +678,24 @@ export function bindingFor(run: VerifiedRun): ApprovalBinding | undefined {
   return run.binding;
 }
 
+/**
+ * Version 3: the recorded round evidence, in round order, each with whether
+ * a bound approval follows it. Empty for versions 1 and 2, whose replayed
+ * round approvals are ordering evidence only. Throws for a run this module
+ * did not create.
+ */
+export function roundEvidenceFor(run: VerifiedRun): readonly RecordedRoundEvidence[] {
+  return metaOf(run).rounds;
+}
+
+/**
+ * Version 3: whether `summary_collision` was recorded. Throws for a run this
+ * module did not create.
+ */
+export function summaryCollisionFor(run: VerifiedRun): boolean {
+  return metaOf(run).summaryCollision;
+}
+
 // ---------------------------------------------------------------------------
 // Internals
 // ---------------------------------------------------------------------------
@@ -615,6 +716,10 @@ interface Builder {
   budgetRecords: BudgetRecord[];
   /** Version 2: the reason the next event must pause with, if any. */
   pendingPause: PauseReason | undefined;
+  /** Version 3: recorded round evidence, in round order. */
+  roundEvidence: RecordedRoundEvidence[];
+  /** Version 3: whether `summary_collision` was recorded. */
+  summaryCollision: boolean;
 }
 
 /** A replayable event: its wire form and its lifecycle event. */
@@ -624,6 +729,30 @@ interface WireEvent {
   readonly lifecycle: RunEvent;
   readonly planDigest?: string;
   readonly binding?: ApprovalBinding;
+  /** Version 3 `round_approved`: the digests it binds. */
+  readonly roundBinding?: { readonly roundDigest: string; readonly changesDigest: string };
+}
+
+/** A version 3 event that never changes the position. */
+type Annotation =
+  | {
+      readonly type: 'round_ready';
+      readonly payload: { readonly [key: string]: CanonicalJsonValue };
+      readonly evidence: {
+        readonly round: number;
+        readonly roundDigest: string;
+        readonly changesDigest: string;
+      };
+    }
+  | {
+      readonly type: 'summary_collision';
+      readonly payload: { readonly [key: string]: CanonicalJsonValue };
+    };
+
+const ANNOTATION_TYPES: ReadonlySet<string> = new Set(['round_ready', 'summary_collision']);
+
+function isAnnotationType(type: unknown): type is Annotation['type'] {
+  return typeof type === 'string' && ANNOTATION_TYPES.has(type);
 }
 
 function startBuilder(genesis: RunGenesis, version: EventSchemaVersion): Builder {
@@ -643,9 +772,11 @@ function startBuilder(genesis: RunGenesis, version: EventSchemaVersion): Builder
     binding: undefined,
     rounds: [],
     version,
-    ledger: version === BUDGET_EVENT_SCHEMA_VERSION ? createBudgetLedger() : undefined,
+    ledger: version === EVENT_SCHEMA_VERSION ? undefined : createBudgetLedger(),
     budgetRecords: [],
     pendingPause: undefined,
+    roundEvidence: [],
+    summaryCollision: false,
   };
 }
 
@@ -665,6 +796,8 @@ function copyBuilder(run: VerifiedRun): Builder {
     ledger: meta.budget?.ledger,
     budgetRecords: meta.budget === undefined ? [] : [...meta.budget.records],
     pendingPause: meta.pendingPause,
+    roundEvidence: [...meta.rounds],
+    summaryCollision: meta.summaryCollision,
   };
 }
 
@@ -730,7 +863,7 @@ function budgetStateAllows(state: RunState, record: BudgetRecord): boolean {
  * caller then applies the event, which the refusal check made legal.
  */
 function checkPausePairing(run: Builder, event: RunEvent): 'budget_inconsistent' | undefined {
-  if (run.version !== BUDGET_EVENT_SCHEMA_VERSION) {
+  if (run.version === EVENT_SCHEMA_VERSION) {
     return undefined;
   }
   const owed = run.pendingPause;
@@ -752,10 +885,26 @@ function checkPausePairing(run: Builder, event: RunEvent): 'budget_inconsistent'
 function applyEvent(
   run: Builder,
   event: WireEvent,
-): 'illegal_transition' | 'binding_inconsistent' | undefined {
+): 'illegal_transition' | 'binding_inconsistent' | 'round_evidence_inconsistent' | undefined {
   const moved = transition(run.position, event.lifecycle);
   if (!moved.ok) {
     return 'illegal_transition';
+  }
+  if (event.roundBinding !== undefined && event.lifecycle.type === 'round_approved') {
+    // Version 3: the approval must name the exact evidence recorded for the
+    // pending round, which no earlier approval used.
+    const round = event.lifecycle.round;
+    const index = run.roundEvidence.findIndex((item) => item.round === round);
+    const recorded = run.roundEvidence[index];
+    if (
+      recorded === undefined ||
+      recorded.approved ||
+      recorded.roundDigest !== event.roundBinding.roundDigest ||
+      recorded.changesDigest !== event.roundBinding.changesDigest
+    ) {
+      return 'round_evidence_inconsistent';
+    }
+    run.roundEvidence[index] = Object.freeze({ ...recorded, approved: true });
   }
   if (event.planDigest !== undefined) {
     run.planDigest = event.planDigest;
@@ -781,6 +930,80 @@ function applyEvent(
   }
   run.position = moved.next;
   return undefined;
+}
+
+/**
+ * Applies a version 3 annotation (`round_ready`, `summary_collision`). Never
+ * changes the position. Returns a reason on failure.
+ */
+function applyAnnotation(
+  run: Builder,
+  note: Annotation,
+): 'budget_inconsistent' | 'round_evidence_inconsistent' | 'illegal_transition' | undefined {
+  if (run.pendingPause !== undefined) {
+    return 'budget_inconsistent';
+  }
+  if (note.type === 'summary_collision') {
+    if (run.summaryCollision) {
+      return 'illegal_transition';
+    }
+    run.summaryCollision = true;
+    return undefined;
+  }
+  const { round, roundDigest, changesDigest } = note.evidence;
+  const { state, round: pending } = run.position;
+  if (state !== 'awaiting_round_approval' || round !== pending) {
+    return 'illegal_transition';
+  }
+  if (run.roundEvidence.some((item) => item.round === round)) {
+    return 'round_evidence_inconsistent';
+  }
+  // Rounds are recorded in order; a repair round follows an approved round.
+  const last = run.roundEvidence[run.roundEvidence.length - 1];
+  if (round === 0 ? last !== undefined : last?.round !== round - 1 || !last.approved) {
+    return 'round_evidence_inconsistent';
+  }
+  run.roundEvidence.push(Object.freeze({ round, roundDigest, changesDigest, approved: false }));
+  return undefined;
+}
+
+function readAnnotation(type: string, payload: Record<string, unknown>): Annotation | undefined {
+  if (type === 'summary_collision') {
+    return hasExactKeys(payload, []) ? { type, payload: {} } : undefined;
+  }
+  if (type !== 'round_ready' || !hasExactKeys(payload, ROUND_EVIDENCE_KEYS)) {
+    return undefined;
+  }
+  return roundReady(payload.round, payload.round_digest, payload.changes_digest);
+}
+
+function readAnnotationInput(event: Record<string, unknown>): Annotation | undefined {
+  if (event.type === 'summary_collision') {
+    return hasExactKeys(event, ['type']) ? { type: 'summary_collision', payload: {} } : undefined;
+  }
+  if (!hasExactKeys(event, ['changesDigest', 'round', 'roundDigest', 'type'])) {
+    return undefined;
+  }
+  return roundReady(event.round, event.roundDigest, event.changesDigest);
+}
+
+function roundReady(
+  round: unknown,
+  roundDigest: unknown,
+  changesDigest: unknown,
+): Annotation | undefined {
+  if (!isRound(round) || !isDigest(roundDigest) || !isDigest(changesDigest)) {
+    return undefined;
+  }
+  return {
+    type: 'round_ready',
+    payload: { changes_digest: changesDigest, round, round_digest: roundDigest },
+    evidence: Object.freeze({ round, roundDigest, changesDigest }),
+  };
+}
+
+function isRound(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0;
 }
 
 function finishWrite(
@@ -857,7 +1080,13 @@ function issue(run: Builder): VerifiedRun {
       : Object.freeze({ ledger: run.ledger, records: Object.freeze([...run.budgetRecords]) });
   META.set(
     verified,
-    Object.freeze({ version: run.version, budget, pendingPause: run.pendingPause }),
+    Object.freeze({
+      version: run.version,
+      budget,
+      pendingPause: run.pendingPause,
+      rounds: Object.freeze([...run.roundEvidence]),
+      summaryCollision: run.summaryCollision,
+    }),
   );
   ISSUED.add(verified);
   return verified;
@@ -1044,7 +1273,11 @@ function genesisPayload(genesis: RunGenesis): { readonly [key: string]: Canonica
 }
 
 /** A logged event (wire type and payload) as a replayable event. */
-function readWireEvent(type: string, payload: Record<string, unknown>): WireEvent | undefined {
+function readWireEvent(
+  type: string,
+  payload: Record<string, unknown>,
+  version: EventSchemaVersion,
+): WireEvent | undefined {
   switch (type) {
     case 'plan_ready': {
       if (!hasExactKeys(payload, ['plan_digest']) || !isDigest(payload.plan_digest)) {
@@ -1066,12 +1299,12 @@ function readWireEvent(type: string, payload: Record<string, unknown>): WireEven
       return binding === undefined ? undefined : planApproved(binding);
     }
     default:
-      return lifecycleEvent(type, payload);
+      return lifecycleEvent(type, payload, version);
   }
 }
 
 /** An encoder input as a replayable event; bare plan events are refused. */
-function readRecordEventInput(event: unknown): WireEvent | undefined {
+function readRecordEventInput(event: unknown, version: EventSchemaVersion): WireEvent | undefined {
   if (!isRecord(event)) {
     return undefined;
   }
@@ -1098,8 +1331,31 @@ function readRecordEventInput(event: unknown): WireEvent | undefined {
   if (typeof type !== 'string') {
     return undefined;
   }
+  if (type === 'round_approved' && version === ROUND_EVENT_SCHEMA_VERSION) {
+    if (!hasExactKeys(event, ['changesDigest', 'round', 'roundDigest', 'type'])) {
+      return undefined;
+    }
+    return roundApprovedV3(event.round, event.roundDigest, event.changesDigest);
+  }
   const { type: _type, ...rest } = event;
-  return lifecycleEvent(type, rest);
+  return lifecycleEvent(type, rest, version);
+}
+
+/** A version 3 `round_approved`, bound to the round's recorded digests. */
+function roundApprovedV3(
+  round: unknown,
+  roundDigest: unknown,
+  changesDigest: unknown,
+): WireEvent | undefined {
+  if (!isRound(round) || !isDigest(roundDigest) || !isDigest(changesDigest)) {
+    return undefined;
+  }
+  return {
+    type: 'round_approved',
+    payload: { changes_digest: changesDigest, round, round_digest: roundDigest },
+    lifecycle: { type: 'round_approved', round },
+    roundBinding: Object.freeze({ roundDigest, changesDigest }),
+  };
 }
 
 function planReady(planDigest: string): WireEvent {
@@ -1127,7 +1383,11 @@ function planApproved(binding: ApprovalBinding): WireEvent {
 }
 
 /** A lifecycle event other than the plan events, with its exact payload. */
-function lifecycleEvent(type: string, payload: Record<string, unknown>): WireEvent | undefined {
+function lifecycleEvent(
+  type: string,
+  payload: Record<string, unknown>,
+  version: EventSchemaVersion,
+): WireEvent | undefined {
   if (BARE_TYPES.has(type)) {
     if (!hasExactKeys(payload, [])) {
       return undefined;
@@ -1136,6 +1396,11 @@ function lifecycleEvent(type: string, payload: Record<string, unknown>): WireEve
     return isValidEvent(lifecycle) ? { type, payload: {}, lifecycle } : undefined;
   }
   if (type === 'round_approved') {
+    if (version === ROUND_EVENT_SCHEMA_VERSION) {
+      return hasExactKeys(payload, ROUND_EVIDENCE_KEYS)
+        ? roundApprovedV3(payload.round, payload.round_digest, payload.changes_digest)
+        : undefined;
+    }
     if (!hasExactKeys(payload, ['round'])) {
       return undefined;
     }
@@ -1144,13 +1409,19 @@ function lifecycleEvent(type: string, payload: Record<string, unknown>): WireEve
       ? { type, payload: { round: lifecycle.round }, lifecycle }
       : undefined;
   }
-  if (type === 'violation' || type === 'budget_paused') {
+  if (
+    type === 'violation' ||
+    type === 'budget_paused' ||
+    (type === 'run_blocked' && version === ROUND_EVENT_SCHEMA_VERSION)
+  ) {
     if (!hasExactKeys(payload, ['reason'])) {
       return undefined;
     }
     const lifecycle = { type, reason: payload.reason };
     return isValidEvent(lifecycle) &&
-      (lifecycle.type === 'violation' || lifecycle.type === 'budget_paused')
+      (lifecycle.type === 'violation' ||
+        lifecycle.type === 'budget_paused' ||
+        lifecycle.type === 'run_blocked')
       ? { type, payload: { reason: lifecycle.reason }, lifecycle }
       : undefined;
   }
@@ -1259,7 +1530,7 @@ function resolveLimits(limits: Partial<RunRecordLimits> | undefined): RunRecordL
  * The run's event schema version from the genesis options: 1 when they or
  * the key are absent. Throws `RangeError`, as for limits, for options that
  * are not a plain object, for any own key other than `eventSchemaVersion`
- * (symbols and `__proto__` included), and for a version other than 1 or 2.
+ * (symbols and `__proto__` included), and for a version other than 1, 2 or 3.
  * An inherited value is ignored.
  */
 function resolveGenesisOptions(options: GenesisOptions | undefined): EventSchemaVersion {

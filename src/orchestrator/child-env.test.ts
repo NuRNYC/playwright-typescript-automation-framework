@@ -19,6 +19,7 @@ import {
   CHILD_KINDS,
   NPM_REGISTRY,
   NPM_SCRIPT_ENV,
+  NPM_SCRIPT_ENV_ADDED,
   SYSTEM_PATH_SUFFIX,
   buildChildEnvironment,
   isValidRunDir,
@@ -679,4 +680,39 @@ test('the module source reads no process environment and imports nothing', () =>
   assert.doesNotMatch(source, /\bglobalThis\b/);
   assert.doesNotMatch(source, /^\s*import\s/m);
   assert.doesNotMatch(source, /\brequire\s*\(/);
+});
+
+test('the observed script-environment additions are frozen, disjoint and never direct', () => {
+  const added = NPM_SCRIPT_ENV_ADDED;
+  const lists: (readonly string[])[] = [
+    added.npmConfig,
+    added.npm,
+    added.shell.darwin,
+    added.shell.linux,
+    added.platform.darwin,
+    added.platform.linux,
+  ];
+  for (const value of [added, added.shell, added.platform, added.observed, ...lists]) {
+    assert.ok(Object.isFrozen(value));
+  }
+  assert.deepEqual(added.observed, { darwin: true, linux: false });
+  // Sources are disjoint from each other and from the modeled npm list.
+  const bySource = [
+    added.npmConfig,
+    added.npm,
+    [...new Set([...added.shell.darwin, ...added.shell.linux])],
+    [...new Set([...added.platform.darwin, ...added.platform.linux])],
+    NPM_SCRIPT_ENV.names,
+  ];
+  const all = bySource.flat();
+  assert.equal(new Set(all).size, all.length);
+  // None of them is ever in a direct child environment.
+  const caller = { HOME: '/Users/operator', TMPDIR: '/tmp/', USER: 'operator' };
+  for (const kind of CHILD_KINDS) {
+    const result = buildChildEnvironment(kind, caller, '/state/runs/task/run');
+    assert.ok(result.ok);
+    for (const name of all) {
+      assert.ok(!Object.hasOwn(result.env, name), `${kind}: ${name}`);
+    }
+  }
 });
