@@ -46,9 +46,19 @@
  *   may be outstanding, including at a verified tail. An invalid payload or
  *   a replay failure is `budget_inconsistent`, without the codec's detail.
  * - `state.json` keeps `state_schema_version: 1`: its shape is unchanged.
+ * - Refusal and pause pairing (version 2 only): a `budget_refused` that
+ *   replays must be followed immediately by `budget_paused` with the same
+ *   reason. A log may end right after the refusal (a recoverable tail: the
+ *   position is unchanged and only the matching pause may come next). A
+ *   refusal is accepted only if the lifecycle would take the matching pause
+ *   from the current position. Any other next event (budget or lifecycle),
+ *   a pause with another reason, and a pause with no refusal right before it
+ *   are `budget_inconsistent`. Replay and `encodeNext` use the same checks.
+ *   Version 1 is unchanged: no budget events, and `budget_paused` stands
+ *   alone.
  * - Not enforced here (later slices): which lifecycle states may take a
- *   budget event, the pairing of a `budget_refused` with `budget_paused`, and
- *   any store or command path that creates a version 2 run.
+ *   budget event, settlement of outstanding attempts, and any store or
+ *   command path that creates a version 2 run.
  *
  * `verifyRunRecord` checks, in order: sizes; the log's genesis, framing,
  * UTF-8 and line limits; each line's strict parse and canonical form; the
@@ -86,6 +96,7 @@ import {
   isValidPosition,
   pendingApproval,
   transition,
+  type PauseReason,
   type RunEvent,
   type RunPosition,
 } from './lifecycle.ts';
@@ -296,6 +307,11 @@ interface RunMeta {
   readonly version: EventSchemaVersion;
   /** `undefined` for version 1. */
   readonly budget: RunBudgetEvidence | undefined;
+  /**
+   * Version 2: the reason of a replayed `budget_refused` that the next event
+   * must pause with; `undefined` when no pause is owed.
+   */
+  readonly pendingPause: PauseReason | undefined;
 }
 
 /** Set for every issued run, together with `ISSUED`. */
@@ -375,6 +391,10 @@ export function verifyRunRecord(
         const event = readWireEvent(envelope.type, envelope.payload);
         if (event === undefined) {
           return inconsistent('bad_envelope');
+        }
+        const paired = checkPausePairing(run, event.lifecycle);
+        if (paired !== undefined) {
+          return inconsistent(paired);
         }
         const applied = applyEvent(run, event);
         if (applied !== undefined) {
@@ -466,6 +486,9 @@ export function encodeNext(
     return refused('bad_event');
   }
   const next = copyBuilder(run);
+  if (checkPausePairing(next, wire.lifecycle) !== undefined) {
+    return refused('budget_inconsistent');
+  }
   const applied = applyEvent(next, wire);
   if (applied !== undefined) {
     return refused(
@@ -571,6 +594,8 @@ interface Builder {
   /** The replayed budget ledger; `undefined` exactly for version 1. */
   ledger: BudgetLedger | undefined;
   budgetRecords: BudgetRecord[];
+  /** Version 2: the reason the next event must pause with, if any. */
+  pendingPause: PauseReason | undefined;
 }
 
 /** A replayable event: its wire form and its lifecycle event. */
@@ -601,6 +626,7 @@ function startBuilder(genesis: RunGenesis, version: EventSchemaVersion): Builder
     version,
     ledger: version === BUDGET_EVENT_SCHEMA_VERSION ? createBudgetLedger() : undefined,
     budgetRecords: [],
+    pendingPause: undefined,
   };
 }
 
@@ -619,13 +645,16 @@ function copyBuilder(run: VerifiedRun): Builder {
     version: meta.version,
     ledger: meta.budget?.ledger,
     budgetRecords: meta.budget === undefined ? [] : [...meta.budget.records],
+    pendingPause: meta.pendingPause,
   };
 }
 
 /**
  * Applies one version 2 budget event to `ledger` through the codec's
  * incremental replay, which decodes the payload first. Any failure is one
- * fixed reason; the codec's own failure code is not passed on.
+ * fixed reason; the codec's own failure code is not passed on. A budget
+ * event while a pause is owed is refused; a refusal is accepted only if the
+ * lifecycle would take its matching pause, and then makes that pause owed.
  */
 function applyBudget(
   run: Builder,
@@ -633,6 +662,9 @@ function applyBudget(
   type: string,
   payload: unknown,
 ): 'budget_inconsistent' | undefined {
+  if (run.pendingPause !== undefined) {
+    return 'budget_inconsistent';
+  }
   let step: BudgetStepResult;
   try {
     step = applyBudgetEvent(ledger, type, payload);
@@ -647,8 +679,37 @@ function applyBudget(
   if (!step.ok) {
     return 'budget_inconsistent';
   }
+  let owed: PauseReason | undefined;
+  if (step.record.type === 'budget_refused') {
+    owed = step.record.reason;
+    if (!transition(run.position, { type: 'budget_paused', reason: owed }).ok) {
+      return 'budget_inconsistent';
+    }
+  }
   run.ledger = step.ledger;
   run.budgetRecords.push(step.record);
+  run.pendingPause = owed;
+  return undefined;
+}
+
+/**
+ * Version 2 pairing for a lifecycle event: while a pause is owed, only
+ * `budget_paused` with the owed reason may follow; otherwise no
+ * `budget_paused` may appear at all. Clears the owed pause on a match. The
+ * caller then applies the event, which the refusal check made legal.
+ */
+function checkPausePairing(run: Builder, event: RunEvent): 'budget_inconsistent' | undefined {
+  if (run.version !== BUDGET_EVENT_SCHEMA_VERSION) {
+    return undefined;
+  }
+  const owed = run.pendingPause;
+  if (owed === undefined) {
+    return event.type === 'budget_paused' ? 'budget_inconsistent' : undefined;
+  }
+  if (event.type !== 'budget_paused' || event.reason !== owed) {
+    return 'budget_inconsistent';
+  }
+  run.pendingPause = undefined;
   return undefined;
 }
 
@@ -763,7 +824,10 @@ function issue(run: Builder): VerifiedRun {
     run.ledger === undefined
       ? undefined
       : Object.freeze({ ledger: run.ledger, records: Object.freeze([...run.budgetRecords]) });
-  META.set(verified, Object.freeze({ version: run.version, budget }));
+  META.set(
+    verified,
+    Object.freeze({ version: run.version, budget, pendingPause: run.pendingPause }),
+  );
   ISSUED.add(verified);
   return verified;
 }
