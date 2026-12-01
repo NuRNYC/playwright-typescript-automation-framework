@@ -10,19 +10,32 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 
 import { checkRoundStart, decidePlanApproval } from './approval-binding.ts';
+import { claudeTotals, openAiTotals } from './budget-ledger.ts';
 import {
+  BUDGET_EVENT_TYPES,
+  replayBudgetEvents,
+  type BudgetRecord,
+  type OpenAiInputs,
+} from './budget-record.ts';
+import { RUN_EVENT_TYPES } from './lifecycle.ts';
+import {
+  BUDGET_EVENT_SCHEMA_VERSION,
   ENCODE_REFUSALS,
   EVENT_SCHEMA_VERSION,
+  EVENT_SCHEMA_VERSIONS,
   RUN_RECORD_LIMITS,
   RUN_RECORD_REASONS,
   STATE_SCHEMA_VERSION,
   ZERO_HASH,
   bindingFor,
+  budgetEvidenceFor,
   encodeGenesis,
   encodeNext,
+  eventSchemaVersionFor,
   recordedRunFor,
   verifyRunRecord,
   type EncodeResult,
+  type GenesisOptions,
   type RecordEvent,
   type RunGenesis,
   type VerifiedRun,
@@ -122,13 +135,13 @@ function bindingPayload(runId = RUN_ID): { [key: string]: Json } {
 }
 
 /** Lines with correct `seq` and `prev_hash`, and their hashes. */
-function chain(steps: readonly Step[]): { lines: string[]; hashes: string[] } {
+function chain(steps: readonly Step[], version = 1): { lines: string[]; hashes: string[] } {
   const lines: string[] = [];
   const hashes: string[] = [];
   steps.forEach((step, seq) => {
     const line = canon({
       at: step.at ?? '2026-11-30T12:00:00Z',
-      event_schema_version: 1,
+      event_schema_version: version,
       payload: step.payload,
       prev_hash: seq === 0 ? ZERO_HASH : (hashes[seq - 1] ?? ''),
       seq,
@@ -957,4 +970,639 @@ test('unknown, inherited and non-object limit options are rejected', () => {
   });
   assert.equal(Object.getPrototypeOf(RUN_RECORD_LIMITS), Object.prototype);
   assert.equal(({} as Record<string, unknown>).maxEvents, undefined);
+});
+
+// ---------------------------------------------------------------------------
+// 0084: opt-in event schema version 2 with offline budget events
+// ---------------------------------------------------------------------------
+
+const V2: GenesisOptions = Object.freeze({ eventSchemaVersion: 2 });
+const AT = '2026-11-30T12:00:00Z';
+
+/**
+ * Ledger inputs for one OpenAI plan attempt. Worked by hand from the ledger
+ * formulas: ceil(4000 / 4) = 1000 estimated input tokens; reservation
+ * ceil((1000 * 2000000 + 1000 * 8000000) / 1e6) = 10000 micro-USD.
+ */
+const OPENAI_INPUTS: OpenAiInputs = Object.freeze({
+  model: 'gpt-test',
+  clock: '2026-11-30T12:00:00Z',
+  priceTakenAt: '2026-11-30T00:00:00Z',
+  rates: Object.freeze({ input: 2_000_000n, cachedInput: 500_000n, output: 8_000_000n }),
+  bytesPerToken: 4,
+  maxPriceAgeSeconds: 86_400,
+  inputBytes: 4_000,
+  maxInputBytes: 100_000,
+  maxOutputTokens: 1_000,
+  allowance: 1_000_000n,
+});
+
+/** Typed records for the encoder. */
+const B = {
+  reserved: (attemptId: string, reserved = 10_000n): BudgetRecord => ({
+    type: 'budget_reserved',
+    provider: 'openai',
+    attemptId,
+    callType: 'plan',
+    inputs: OPENAI_INPUTS,
+    estimatedInputTokens: 1_000,
+    reserved,
+  }),
+  /** Usage 800 in (200 cached), 500 out: ceil((600*2e6 + 200*5e5 + 500*8e6) / 1e6) = 5300. */
+  settled: (attemptId: string): BudgetRecord => ({
+    type: 'budget_settled',
+    provider: 'openai',
+    attemptId,
+    usageStatus: 'reported',
+    reportedUsage: { inputTokens: 800, cachedInputTokens: 200, outputTokens: 500 },
+    committed: 5_300n,
+    exceededEstimate: false,
+  }),
+  /** Missing usage keeps the full reservation. */
+  missing: (attemptId: string): BudgetRecord => ({
+    type: 'budget_settled',
+    provider: 'openai',
+    attemptId,
+    usageStatus: 'missing',
+    reportedUsage: null,
+    committed: 10_000n,
+    exceededEstimate: false,
+  }),
+  /** By default an allowance of 5000 cannot hold a 10000 reservation. */
+  refused: (attemptId: string, allowance = 5_000n): BudgetRecord => ({
+    type: 'budget_refused',
+    provider: 'openai',
+    attemptId,
+    callType: 'plan',
+    reason: 'budget_insufficient',
+    detail: 'balance',
+    evidence: 'recomputed_from_inputs',
+    inputs: { ...OPENAI_INPUTS, allowance },
+  }),
+  claudeReserved: (invocationId: string): BudgetRecord => ({
+    type: 'budget_reserved',
+    provider: 'claude_code',
+    invocationId,
+    inputs: { cap: 2_000_000n, allowance: 10_000_000n },
+    reserved: 2_000_000n,
+  }),
+  claudeSettled: (invocationId: string): BudgetRecord => ({
+    type: 'budget_settled',
+    provider: 'claude_code',
+    invocationId,
+    reportedStatus: 'reported',
+    reportedCost: 1_500_000n,
+    debited: 2_000_000n,
+    reportedExceedsCap: false,
+  }),
+};
+
+const budget = (record: BudgetRecord): RecordEvent => ({ type: 'budget', record });
+
+/** The same events as wire payloads, written by hand (not by the codec). */
+const OPENAI_INPUTS_WIRE: { [key: string]: Json } = {
+  allowance_micro_usd: '1000000',
+  bytes_per_token: 4,
+  clock: '2026-11-30T12:00:00Z',
+  input_bytes: 4000,
+  max_input_bytes: 100000,
+  max_output_tokens: 1000,
+  max_price_age_seconds: 86400,
+  model: 'gpt-test',
+  price_taken_at: '2026-11-30T00:00:00Z',
+  rates: { cached_input: '500000', input: '2000000', output: '8000000' },
+};
+const W = {
+  reserved: (id: string, reserved = '10000', model = 'gpt-test'): Step => ({
+    type: 'budget_reserved',
+    payload: {
+      attempt_id: id,
+      call_type: 'plan',
+      estimated_input_tokens: 1000,
+      inputs: { ...OPENAI_INPUTS_WIRE, model },
+      provider: 'openai',
+      reserved_micro_usd: reserved,
+    },
+  }),
+  settled: (id: string): Step => ({
+    type: 'budget_settled',
+    payload: {
+      attempt_id: id,
+      committed_micro_usd: '5300',
+      exceeded_estimate: false,
+      provider: 'openai',
+      reported_usage: { cached_input_tokens: 200, input_tokens: 800, output_tokens: 500 },
+      usage_status: 'reported',
+    },
+  }),
+  refused: (id: string, allowance = '5000'): Step => ({
+    type: 'budget_refused',
+    payload: {
+      attempt_id: id,
+      call_type: 'plan',
+      detail: 'balance',
+      evidence: 'recomputed_from_inputs',
+      inputs: { ...OPENAI_INPUTS_WIRE, allowance_micro_usd: allowance },
+      provider: 'openai',
+      reason: 'budget_insufficient',
+    },
+  }),
+};
+
+type Written = Extract<EncodeResult, { ok: true }>;
+
+/** Genesis (version 2 unless told otherwise) and then `events`, all accepted. */
+function write(
+  events: readonly RecordEvent[],
+  options: GenesisOptions = V2,
+): { lines: Uint8Array[]; last: Written } {
+  const g = encodeGenesis(GENESIS, AT, undefined, options);
+  assert.ok(g.ok);
+  let last: Written = g;
+  const lines = [g.line];
+  for (const event of events) {
+    const next = encodeNext(last.run, event, AT);
+    assert.ok(next.ok, event.type);
+    lines.push(next.line);
+    last = next;
+  }
+  return { lines, last };
+}
+
+const concat = (parts: readonly Uint8Array[]): Uint8Array =>
+  new Uint8Array(parts.flatMap((part) => [...part]));
+
+const refusedWith = (code: string): EncodeResult => ({
+  ok: false,
+  code: 'event_refused',
+  reason: code as Extract<EncodeResult, { ok: false }>['reason'],
+});
+
+test('version 1 stays the default: the same bytes, no budget evidence, the same run shape', () => {
+  const at = '2026-11-30T12:23:32Z';
+  const options: (GenesisOptions | undefined)[] = [
+    undefined,
+    {},
+    { eventSchemaVersion: 1 },
+    // An inherited option is not an option.
+    Object.create({ eventSchemaVersion: 2 }) as GenesisOptions,
+  ];
+  for (const option of options) {
+    const g = encodeGenesis(GENESIS, at, undefined, option);
+    assert.ok(g.ok);
+    assert.deepEqual(g.line, log(L0));
+    assert.deepEqual(g.state, enc(stateText(RUN_ID, 0, H0, { state: 'planning', round: 0 })));
+    assert.equal(eventSchemaVersionFor(g.run), 1);
+    assert.equal(budgetEvidenceFor(g.run), undefined);
+  }
+  const v = verdict([L0, L1, L2], STATE);
+  assert.ok(v.ok);
+  assert.equal(eventSchemaVersionFor(v.run), 1);
+  assert.equal(budgetEvidenceFor(v.run), undefined);
+  // `VerifiedRun` gained no field: version and budget evidence live beside it.
+  assert.deepEqual(Object.keys(v.run).sort(), [
+    'anchor',
+    'binding',
+    'eventCount',
+    'genesis',
+    'largestLineBytes',
+    'logBytes',
+    'planDigest',
+    'position',
+    'replayedRoundApprovals',
+  ]);
+  // A version 1 run refuses a budget append, and a budget line in its log.
+  assert.deepEqual(
+    encodeNext(v.run, budget(B.reserved('attempt-1')), AT),
+    refusedWith('bad_event'),
+  );
+  assert.equal(
+    reason(chain([S.genesis(), W.reserved('attempt-1')]).lines, undefined),
+    'bad_envelope',
+  );
+  const v2Line = canon({
+    at: AT,
+    event_schema_version: 2,
+    payload: W.reserved('attempt-1').payload,
+    prev_hash: H0,
+    seq: 1,
+    type: 'budget_reserved',
+  });
+  assert.equal(reason([L0, v2Line], undefined), 'bad_envelope');
+});
+
+test('version 2 genesis differs from version 1 only in the envelope version', () => {
+  const g = encodeGenesis(GENESIS, '2026-11-30T12:23:32Z', undefined, V2);
+  assert.ok(g.ok);
+  const l0v2 = L0.replace('"event_schema_version":1', '"event_schema_version":2');
+  assert.notEqual(l0v2, L0);
+  assert.deepEqual(g.line, log(l0v2));
+  const genesisState = stateText(RUN_ID, 0, sha(l0v2), { state: 'planning', round: 0 });
+  assert.ok(genesisState.includes('"state_schema_version":1'));
+  assert.deepEqual(g.state, enc(genesisState));
+  const v = verdict([l0v2], genesisState);
+  assert.ok(v.ok);
+  assert.deepEqual(v.run, g.run);
+  assert.deepEqual(v.run.genesis, GENESIS);
+  assert.equal(eventSchemaVersionFor(v.run), 2);
+  const evidence = budgetEvidenceFor(v.run);
+  assert.deepEqual(evidence, {
+    ledger: { openAiAttempts: [], openAiBlock: null, claudeInvocations: [] },
+    records: [],
+  });
+  assert.deepEqual(budgetEvidenceFor(g.run), evidence);
+});
+
+test('version 2 budget events chain like any event and never move the position', () => {
+  const steps = [
+    S.genesis(),
+    W.reserved('attempt-1'),
+    W.settled('attempt-1'),
+    S.planReady(),
+    W.refused('attempt-2'),
+  ];
+  const { lines, hashes } = chain(steps, 2);
+  // The encoder writes exactly the hand-built lines.
+  const written = write([
+    budget(B.reserved('attempt-1')),
+    budget(B.settled('attempt-1')),
+    { type: 'plan_ready', planDigest: PLAN_DIGEST },
+    budget(B.refused('attempt-2')),
+  ]);
+  assert.equal(written.lines.length, lines.length);
+  written.lines.forEach((line, i) => {
+    assert.deepEqual(line, log(lines[i] ?? ''), String(i));
+  });
+  // Every prefix verifies; a budget event can be the anchor, and the
+  // position is the one the lifecycle events alone give.
+  const positions = [
+    'planning',
+    'planning',
+    'planning',
+    'awaiting_plan_approval',
+    'awaiting_plan_approval',
+  ];
+  for (let n = 1; n <= lines.length; n++) {
+    const state = stateText(RUN_ID, n - 1, hashes[n - 1] ?? '', {
+      state: positions[n - 1] ?? '',
+      round: 0,
+    });
+    const v = verdict(lines.slice(0, n), state);
+    assert.ok(v.ok, String(n));
+    assert.equal(v.run.anchor.hash, hashes[n - 1]);
+  }
+  const finalState = stateText(RUN_ID, 4, hashes[4] ?? '', {
+    state: 'awaiting_plan_approval',
+    round: 0,
+  });
+  assert.deepEqual(written.last.state, enc(finalState));
+  const v = verdict(lines, finalState);
+  assert.ok(v.ok);
+  assert.deepEqual(v.run, written.last.run);
+  assert.equal(v.run.planDigest, PLAN_DIGEST);
+  // A state claiming the budget event moved the run is refused.
+  const paused = stateText(RUN_ID, 1, hashes[1] ?? '', { state: 'paused_for_human', round: 0 });
+  assert.equal(reason(lines.slice(0, 2), paused), 'state_mismatch');
+  // Evidence: decoded records in log order and the replayed ledger.
+  const evidence = budgetEvidenceFor(v.run);
+  assert.ok(evidence !== undefined);
+  assert.deepEqual(evidence, budgetEvidenceFor(written.last.run));
+  assert.deepEqual(evidence.records, [
+    B.reserved('attempt-1'),
+    B.settled('attempt-1'),
+    B.refused('attempt-2'),
+  ]);
+  assert.deepEqual(openAiTotals(evidence.ledger), { outstanding: 0n, committed: 5_300n });
+  const frozen = [evidence, evidence.records, evidence.ledger, evidence.ledger.openAiAttempts];
+  for (const part of frozen) {
+    assert.ok(Object.isFrozen(part));
+  }
+  // The run stays serializable: no bigint reaches `VerifiedRun`.
+  assert.doesNotThrow(() => JSON.stringify(v.run));
+});
+
+test('outstanding reservations stay at a verified tail, with the ledger concurrency', () => {
+  const head = write([
+    budget(B.reserved('attempt-1')),
+    budget(B.reserved('attempt-2')),
+    budget(B.claudeReserved('claude-1')),
+  ]);
+  const v = verifyRunRecord(RUN_ID, concat(head.lines), head.last.state);
+  assert.ok(v.ok);
+  const open = budgetEvidenceFor(v.run);
+  assert.ok(open !== undefined);
+  const unsettled = open.ledger.openAiAttempts.filter((attempt) => attempt.settlement === null);
+  assert.deepEqual(
+    unsettled.map((attempt) => attempt.attemptId),
+    ['attempt-1', 'attempt-2'],
+  );
+  assert.deepEqual(openAiTotals(open.ledger), { outstanding: 20_000n, committed: 0n });
+  assert.deepEqual(claudeTotals(open.ledger), {
+    outstanding: 2_000_000n,
+    debited: 0n,
+    reported: 0n,
+  });
+  // Appending from a verified run never changes it: two appends from the same
+  // run are independent (ordering is the store's concern).
+  const a = encodeNext(v.run, budget(B.missing('attempt-2')), AT);
+  const b = encodeNext(v.run, budget(B.settled('attempt-1')), AT);
+  assert.ok(a.ok && b.ok);
+  assert.deepEqual(budgetEvidenceFor(v.run), open);
+  // Lifecycle events may follow while reservations are outstanding, and
+  // settlements may come in any order.
+  let last: Written = a;
+  const lines = [...head.lines, a.line];
+  const rest: RecordEvent[] = [
+    { type: 'plan_ready', planDigest: PLAN_DIGEST },
+    budget(B.claudeSettled('claude-1')),
+    budget(B.settled('attempt-1')),
+  ];
+  for (const event of rest) {
+    const next = encodeNext(last.run, event, AT);
+    assert.ok(next.ok, event.type);
+    lines.push(next.line);
+    last = next;
+  }
+  const all = concat(lines);
+  const done = verifyRunRecord(RUN_ID, all, last.state);
+  assert.ok(done.ok);
+  assert.deepEqual(done.run, last.run);
+  assert.equal(done.run.position.state, 'awaiting_plan_approval');
+  const evidence = budgetEvidenceFor(done.run);
+  assert.ok(evidence !== undefined);
+  assert.deepEqual(openAiTotals(evidence.ledger), { outstanding: 0n, committed: 15_300n });
+  assert.deepEqual(claudeTotals(evidence.ledger), {
+    outstanding: 0n,
+    debited: 2_000_000n,
+    reported: 1_500_000n,
+  });
+  // Incremental replay equals the codec's batch replay of the same events.
+  const wire = new TextDecoder()
+    .decode(all)
+    .split('\n')
+    .filter((line) => line !== '')
+    .map((line) => JSON.parse(line) as { type: string; payload: unknown })
+    .filter((event) => (BUDGET_EVENT_TYPES as readonly string[]).includes(event.type));
+  assert.equal(wire.length, 6);
+  const batch = replayBudgetEvents(wire);
+  assert.ok(batch.ok);
+  assert.deepEqual(evidence.ledger, batch.ledger);
+  assert.deepEqual(evidence.records, batch.records);
+});
+
+test('version 2 refuses mixed versions, budget genesis and a changed state version', () => {
+  const g = chain([S.genesis()], 2);
+  const g0 = g.lines[0] ?? '';
+  const h0 = g.hashes[0] ?? '';
+  const line = (version: Json, type: string, payload: { [key: string]: Json }): string =>
+    canon({ at: AT, event_schema_version: version, payload, prev_hash: h0, seq: 1, type });
+  const second = (text: string): string => reason([g0, text], undefined);
+  const ready = { plan_digest: PLAN_DIGEST };
+  // A version 1 or unknown-version event inside a version 2 run.
+  assert.equal(second(line(1, 'plan_ready', ready)), 'bad_envelope');
+  const reserved = W.reserved('attempt-1').payload;
+  assert.equal(second(line(1, 'budget_reserved', reserved)), 'bad_envelope');
+  for (const version of [0, 3, '2']) {
+    assert.equal(second(line(version, 'plan_ready', ready)), 'bad_envelope');
+  }
+  // The same events at the run's version pass replay (and stop at the state).
+  assert.equal(second(line(2, 'plan_ready', ready)), 'missing_state');
+  assert.equal(second(line(2, 'budget_reserved', reserved)), 'missing_state');
+  // An unknown genesis version, as before.
+  assert.equal(reason(chain([S.genesis()], 3).lines, undefined), 'bad_genesis');
+  assert.equal(reason(chain([S.genesis()], 0).lines, undefined), 'bad_genesis');
+  // Event 0 is always run_created; a budget event cannot be genesis.
+  assert.equal(reason(chain([W.reserved('attempt-1')], 2).lines, undefined), 'bad_genesis');
+  assert.equal(reason(chain([S.genesis(), S.genesis()], 2).lines, undefined), 'bad_genesis');
+  // state.json stays at version 1 for a version 2 run.
+  const state = stateText(RUN_ID, 0, h0, { state: 'planning', round: 0 });
+  assert.equal(verdict(g.lines, state).ok, true);
+  assert.equal(
+    reason(g.lines, state.replace('"state_schema_version":1', '"state_schema_version":2')),
+    'malformed_state',
+  );
+});
+
+test('budget lines get the same chain and anchor refusals as any line', () => {
+  const extended = chain(
+    [S.genesis(), W.reserved('attempt-1'), W.settled('attempt-1'), S.planReady()],
+    2,
+  );
+  const [g0 = '', b1 = '', b2 = '', extra = ''] = extended.lines;
+  const state = stateText(RUN_ID, 2, extended.hashes[2] ?? '', { state: 'planning', round: 0 });
+  assert.equal(verdict([g0, b1, b2], state).ok, true);
+  // `at` is the first key, so the first replacement changes only the audit time.
+  const later = (text: string): string => text.replace('12:00:00Z', '12:01:00Z');
+  assert.equal(reason([g0, b1], state), 'anchor_mismatch');
+  assert.equal(reason([g0, b1, later(b2)], state), 'anchor_mismatch');
+  assert.equal(reason([g0, b1, b2, extra], state), 'anchor_mismatch');
+  assert.equal(reason([g0, later(b1), b2], state), 'prev_hash_mismatch');
+  assert.equal(reason([g0, b2], state), 'sequence_mismatch');
+  assert.equal(
+    (verifyRunRecord(RUN_ID, enc(`${g0}\n${b1}\n${b2}`), enc(state)) as { reason: string }).reason,
+    'torn_line',
+  );
+  assert.equal(reason([g0, b1, b2], undefined), 'missing_state');
+});
+
+test('invalid budget payloads and replays are budget_inconsistent, with no detail', () => {
+  const head = [S.genesis(), W.reserved('attempt-1')];
+  const rp = W.reserved('attempt-1').payload;
+  function alone(type: string, payload: { [key: string]: Json }): Step[] {
+    return [S.genesis(), { type, payload }];
+  }
+  const cases: [string, Step[]][] = [
+    ['extra key', alone('budget_reserved', { ...rp, extra: 1 })],
+    ['number money', alone('budget_reserved', { ...rp, reserved_micro_usd: 10000 })],
+    ['leading zero', [S.genesis(), W.reserved('attempt-1', '010000')]],
+    ['unknown provider', alone('budget_reserved', { ...rp, provider: 'other' })],
+    ['empty payload', alone('budget_settled', {})],
+    ['derived mismatch', [S.genesis(), W.reserved('attempt-1', '10001', 'CANARY-model')]],
+    ['unknown reservation', [S.genesis(), W.settled('attempt-1')]],
+    ['double settlement', [...head, W.settled('attempt-1'), W.settled('attempt-1')]],
+    ['reused id', [...head, W.reserved('attempt-1')]],
+    ['refusal that the inputs grant', [S.genesis(), W.refused('attempt-2', '1000000')]],
+    ['refusal of a used id', [...head, W.refused('attempt-1')]],
+  ];
+  for (const [name, steps] of cases) {
+    const v = verdict(chain(steps, 2).lines, undefined);
+    assert.equal(v.ok, false, name);
+    assert.ok(!v.ok && v.reason === 'budget_inconsistent', name);
+    assert.ok(!JSON.stringify(v).includes('CANARY'), name);
+    assert.deepEqual(Object.keys(v).sort(), ['code', 'ok', 'reason'], name);
+  }
+});
+
+test('the encoder refuses budget appends it cannot replay', () => {
+  const { last } = write([]);
+  const reserved = B.reserved('attempt-1');
+  const cases: [unknown, string][] = [
+    [{ type: 'budget' }, 'bad_event'],
+    [{ type: 'budget', record: reserved, extra: 1 }, 'bad_event'],
+    [{ type: 'budget_reserved', record: reserved }, 'bad_event'],
+    [{ type: 'budget', record: null }, 'budget_inconsistent'],
+    [{ type: 'budget', record: { ...reserved, reserved: 10_000 } }, 'budget_inconsistent'],
+    [{ type: 'budget', record: { ...reserved, attemptId: '' } }, 'budget_inconsistent'],
+    [{ type: 'budget', record: { ...reserved, type: 'budget_paused' } }, 'budget_inconsistent'],
+    [budget(B.reserved('attempt-1', 9_999n)), 'budget_inconsistent'],
+    [budget(B.settled('attempt-1')), 'budget_inconsistent'],
+    [budget(B.refused('attempt-2', 1_000_000n)), 'budget_inconsistent'],
+  ];
+  for (const [i, [event, code]] of cases.entries()) {
+    assert.deepEqual(encodeNext(last.run, event as RecordEvent, AT), refusedWith(code), String(i));
+  }
+  const event = budget(B.reserved('attempt-1'));
+  assert.deepEqual(encodeNext({ ...last.run }, event, AT), refusedWith('unverified_run'));
+  assert.deepEqual(encodeNext(last.run, event, '2026-11-30'), refusedWith('bad_timestamp'));
+  // Nothing was recorded by the refusals.
+  assert.deepEqual(budgetEvidenceFor(last.run)?.records, []);
+  assert.equal(encodeNext(last.run, event, AT).ok, true);
+});
+
+test('genesis options are validated like limits', () => {
+  const bad: unknown[] = [
+    { eventSchemaVersion: 3 },
+    { eventSchemaVersion: 0 },
+    { eventSchemaVersion: '2' },
+    { eventSchemaVersion: undefined },
+    { eventSchemaVersion: 2, extra: 1 },
+    { other: 1 },
+    JSON.parse('{"__proto__": 2}'),
+    { [Symbol('version')]: 2 },
+    null,
+    [],
+    2,
+  ];
+  for (const options of bad) {
+    assert.throws(
+      () => encodeGenesis(GENESIS, AT, undefined, options as GenesisOptions),
+      RangeError,
+    );
+  }
+  assert.throws(() => encodeGenesis(GENESIS, AT, { other: 1 } as object, V2), RangeError);
+});
+
+test('deferred boundaries: no lifecycle gating and no refusal-to-pause pairing yet', () => {
+  // Lifecycle gating is a later slice: a budget event verifies in any state,
+  // a terminal one included, and leaves it unchanged.
+  const afterAbort = chain([S.genesis(), S.bare('abort'), W.reserved('attempt-1')], 2);
+  const cancelled = stateText(RUN_ID, 2, afterAbort.hashes[2] ?? '', {
+    state: 'cancelled',
+    round: 0,
+  });
+  assert.equal(verdict(afterAbort.lines, cancelled).ok, true);
+  const encoded = write([{ type: 'abort' }, budget(B.reserved('attempt-1'))]);
+  assert.equal(encoded.last.run.position.state, 'cancelled');
+  // Pairing is a later slice: a refusal with no pause verifies, and a pause
+  // need not follow a refusal or share its reason.
+  const unpaired = write([budget(B.refused('attempt-2'))]);
+  assert.equal(unpaired.last.run.position.state, 'planning');
+  assert.equal(verifyRunRecord(RUN_ID, concat(unpaired.lines), unpaired.last.state).ok, true);
+  const mismatched = write([
+    budget(B.refused('attempt-2')),
+    { type: 'budget_paused', reason: 'cost_not_estimable' },
+  ]);
+  assert.equal(mismatched.last.run.position.state, 'paused_for_human');
+  const paired = verifyRunRecord(RUN_ID, concat(mismatched.lines), mismatched.last.state);
+  assert.equal(paired.ok, true);
+});
+
+test('a lifecycle-only version 2 run replays exactly like version 1', () => {
+  const events: RecordEvent[] = [
+    { type: 'plan_ready', planDigest: PLAN_DIGEST },
+    { type: 'plan_approved', binding: BINDING },
+    { type: 'start_round' },
+    { type: 'implementation_finished' },
+    { type: 'verification_passed' },
+  ];
+  const one = write(events, { eventSchemaVersion: 1 });
+  const two = write(events);
+  assert.equal(eventSchemaVersionFor(one.last.run), 1);
+  assert.equal(eventSchemaVersionFor(two.last.run), 2);
+  const keys = ['position', 'genesis', 'planDigest', 'binding', 'eventCount', 'logBytes'] as const;
+  for (const key of keys) {
+    assert.deepEqual(two.last.run[key], one.last.run[key], key);
+  }
+  assert.deepEqual(two.last.run.replayedRoundApprovals, one.last.run.replayedRoundApprovals);
+  const v = verifyRunRecord(RUN_ID, concat(two.lines), two.last.state);
+  assert.ok(v.ok);
+  assert.deepEqual(v.run, two.last.run);
+  assert.deepEqual(budgetEvidenceFor(v.run)?.records, []);
+});
+
+test('budget lines count toward every limit, on append and on verification', () => {
+  const { lines, last } = write([]);
+  const event = budget(B.reserved('attempt-1'));
+  const ok = encodeNext(last.run, event, AT);
+  assert.ok(ok.ok);
+  const bytes = ok.line.length - 1;
+  assert.ok(bytes > last.run.largestLineBytes);
+  const total = last.run.logBytes + bytes + 1;
+  const append = (limits: object): EncodeResult => encodeNext(last.run, event, AT, limits);
+  const tooLarge = refusedWith('too_large');
+  assert.deepEqual(append({ maxLineBytes: bytes - 1 }), tooLarge);
+  assert.equal(append({ maxLineBytes: bytes }).ok, true);
+  assert.deepEqual(append({ maxEvents: 1 }), tooLarge);
+  assert.equal(append({ maxEvents: 2 }).ok, true);
+  assert.deepEqual(append({ maxLogBytes: total - 1 }), tooLarge);
+  assert.equal(append({ maxLogBytes: total }).ok, true);
+  const all = concat([...lines, ok.line]);
+  assert.equal(all.length, total);
+  const check = (limits: object): boolean | string => {
+    const v = verifyRunRecord(RUN_ID, all, ok.state, limits);
+    return v.ok ? true : v.reason;
+  };
+  assert.equal(check({ maxLineBytes: bytes }), true);
+  assert.equal(check({ maxLineBytes: bytes - 1 }), 'too_large');
+  assert.equal(check({ maxEvents: 2 }), true);
+  assert.equal(check({ maxEvents: 1 }), 'too_large');
+  assert.equal(check({ maxLogBytes: total }), true);
+  assert.equal(check({ maxLogBytes: total - 1 }), 'too_large');
+});
+
+test('version constants, reason lists and evidence accessors', () => {
+  assert.equal(EVENT_SCHEMA_VERSION, 1);
+  assert.equal(BUDGET_EVENT_SCHEMA_VERSION, 2);
+  assert.equal(STATE_SCHEMA_VERSION, 1);
+  assert.deepEqual(EVENT_SCHEMA_VERSIONS, [1, 2]);
+  assert.ok(Object.isFrozen(EVENT_SCHEMA_VERSIONS));
+  // Existing codes keep their order; the new one is appended.
+  assert.deepEqual(RUN_RECORD_REASONS, [
+    'too_large',
+    'bad_genesis',
+    'torn_line',
+    'invalid_utf8',
+    'malformed_line',
+    'not_canonical',
+    'bad_envelope',
+    'sequence_mismatch',
+    'prev_hash_mismatch',
+    'run_id_mismatch',
+    'illegal_transition',
+    'binding_inconsistent',
+    'missing_state',
+    'malformed_state',
+    'anchor_mismatch',
+    'state_mismatch',
+    'budget_inconsistent',
+  ]);
+  assert.deepEqual(ENCODE_REFUSALS, [
+    'unverified_run',
+    'bad_genesis',
+    'bad_timestamp',
+    'bad_event',
+    'illegal_transition',
+    'binding_inconsistent',
+    'too_large',
+    'budget_inconsistent',
+  ]);
+  // Budget and lifecycle wire types are disjoint.
+  const lifecycle = new Set<string>([...RUN_EVENT_TYPES, 'run_created']);
+  for (const type of BUDGET_EVENT_TYPES) {
+    assert.ok(!lifecycle.has(type), type);
+  }
+  // Accessors accept only runs this module issued.
+  const { last } = write([budget(B.reserved('attempt-1'))]);
+  assert.throws(() => budgetEvidenceFor({ ...last.run }), TypeError);
+  assert.throws(() => eventSchemaVersionFor({ ...last.run }), TypeError);
 });

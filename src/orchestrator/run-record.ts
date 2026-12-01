@@ -30,6 +30,26 @@
  *   bytes. Checked before parsing, and by the encoder before returning bytes.
  *   Callers (tests) may pass tighter limits, never looser ones.
  *
+ * Event schema version 2 (opt-in, ADR-0014 section 8):
+ * - Selected only at genesis (`encodeGenesis` option `eventSchemaVersion:
+ *   2`); version 1 stays the default and its bytes are unchanged. The
+ *   genesis payload is the same in both versions; only the envelope's
+ *   `event_schema_version` differs. Every event of a run carries its genesis
+ *   version; a line with another version is `bad_envelope`, as before.
+ * - Version 2 adds the budget event types of `budget-record.ts`
+ *   (`budget_reserved`, `budget_settled`, `budget_refused`) with that
+ *   codec's payloads. They are ordinary chain events: they take `seq` and
+ *   `prev_hash`, and the anchor may name one, but they never change the
+ *   replayed position, and event 0 is always `run_created`. Replay applies
+ *   each through `applyBudgetEvent` to a ledger that starts empty with the
+ *   genesis, so the ledger's concurrency rules hold: several reservations
+ *   may be outstanding, including at a verified tail. An invalid payload or
+ *   a replay failure is `budget_inconsistent`, without the codec's detail.
+ * - `state.json` keeps `state_schema_version: 1`: its shape is unchanged.
+ * - Not enforced here (later slices): which lifecycle states may take a
+ *   budget event, the pairing of a `budget_refused` with `budget_paused`, and
+ *   any store or command path that creates a version 2 run.
+ *
  * `verifyRunRecord` checks, in order: sizes; the log's genesis, framing,
  * UTF-8 and line limits; each line's strict parse and canonical form; the
  * envelope; sequence and previous hash; genesis and the caller's expected
@@ -52,6 +72,15 @@
  */
 import { canonicalize, type CanonicalJsonValue } from './canonical-json.ts';
 import type { ApprovalBinding, RecordedRun } from './approval-binding.ts';
+import { createBudgetLedger, type BudgetLedger } from './budget-ledger.ts';
+import {
+  applyBudgetEvent,
+  encodeBudgetEvent,
+  isBudgetEventType,
+  type BudgetRecord,
+  type BudgetStepResult,
+  type EncodedBudgetEvent,
+} from './budget-record.ts';
 import {
   isValidEvent,
   isValidPosition,
@@ -64,7 +93,16 @@ import { parsePlanJson } from './plan-json.ts';
 import { MAX_TASK_ID_LENGTH, RISKS, type Risk } from './task-note.ts';
 import { notePathProblem } from './validate-cli.ts';
 
+/** The default event schema version. */
 export const EVENT_SCHEMA_VERSION = 1;
+/** The opt-in event schema version that adds the budget event types. */
+export const BUDGET_EVENT_SCHEMA_VERSION = 2;
+export const EVENT_SCHEMA_VERSIONS = Object.freeze([
+  EVENT_SCHEMA_VERSION,
+  BUDGET_EVENT_SCHEMA_VERSION,
+] as const);
+export type EventSchemaVersion = (typeof EVENT_SCHEMA_VERSIONS)[number];
+/** Unchanged by version 2: the state shape is the same. */
 export const STATE_SCHEMA_VERSION = 1;
 /** `prev_hash` of event 0. */
 export const ZERO_HASH = '0'.repeat(64);
@@ -103,6 +141,8 @@ export const RUN_RECORD_REASONS = Object.freeze([
   'malformed_state',
   'anchor_mismatch',
   'state_mismatch',
+  /** Version 2 only: a budget payload or its ledger replay failed. */
+  'budget_inconsistent',
 ] as const);
 export type RunRecordReason = (typeof RUN_RECORD_REASONS)[number];
 
@@ -115,6 +155,8 @@ export const ENCODE_REFUSALS = Object.freeze([
   'illegal_transition',
   'binding_inconsistent',
   'too_large',
+  /** Version 2 only: the budget record is invalid or the ledger refuses it. */
+  'budget_inconsistent',
 ] as const);
 export type EncodeRefusal = (typeof ENCODE_REFUSALS)[number];
 
@@ -170,11 +212,37 @@ export type RunRecordVerdict =
       readonly reason: RunRecordReason;
     };
 
-/** An event to encode. `plan_ready` and `plan_approved` need their data. */
+/**
+ * An event to encode. `plan_ready` and `plan_approved` need their data. A
+ * `budget` event carries a `budget-record.ts` record and is accepted only by
+ * a version 2 run; a version 1 run refuses it as `bad_event`.
+ */
 export type RecordEvent =
   | { readonly type: 'plan_ready'; readonly planDigest: string }
   | { readonly type: 'plan_approved'; readonly binding: ApprovalBinding }
+  | { readonly type: 'budget'; readonly record: BudgetRecord }
   | Exclude<RunEvent, { readonly type: 'plan_ready' } | { readonly type: 'plan_approved' }>;
+
+/** Options fixed at genesis for the run's whole life. */
+export interface GenesisOptions {
+  /** The run's event schema version; `EVENT_SCHEMA_VERSION` (1) when omitted. */
+  readonly eventSchemaVersion?: EventSchemaVersion;
+}
+
+/**
+ * Verified budget evidence of a version 2 run, from `budgetEvidenceFor`. Kept
+ * off `VerifiedRun` so that existing consumers, which may serialize a run,
+ * never meet a `bigint`. Frozen.
+ */
+export interface RunBudgetEvidence {
+  /**
+   * The ledger replayed from every budget event in log order, from an empty
+   * ledger at genesis. Outstanding reservations stay in it.
+   */
+  readonly ledger: BudgetLedger;
+  /** The decoded budget records, in log order. */
+  readonly records: readonly BudgetRecord[];
+}
 
 export type EncodeResult =
   | {
@@ -223,6 +291,16 @@ const BARE_TYPES: ReadonlySet<string> = new Set([
 /** Runs created by this module; the encoder accepts only these. */
 const ISSUED = new WeakSet<VerifiedRun>();
 
+/** What an issued run carries beside its `VerifiedRun` fields. */
+interface RunMeta {
+  readonly version: EventSchemaVersion;
+  /** `undefined` for version 1. */
+  readonly budget: RunBudgetEvidence | undefined;
+}
+
+/** Set for every issued run, together with `ISSUED`. */
+const META = new WeakMap<VerifiedRun, RunMeta>();
+
 // ---------------------------------------------------------------------------
 // Verification
 // ---------------------------------------------------------------------------
@@ -262,6 +340,10 @@ export function verifyRunRecord(
     if (envelope === undefined) {
       return inconsistent(seq === 0 ? 'bad_genesis' : 'bad_envelope');
     }
+    // Mixed versions: refused where version 1 refused any other version.
+    if (run !== undefined && envelope.version !== run.version) {
+      return inconsistent('bad_envelope');
+    }
     if (envelope.seq !== seq) {
       return inconsistent(seq === 0 ? 'bad_genesis' : 'sequence_mismatch');
     }
@@ -276,7 +358,7 @@ export function verifyRunRecord(
       if (genesis.runId !== expectedRunId) {
         return inconsistent('run_id_mismatch');
       }
-      run = startBuilder(genesis);
+      run = startBuilder(genesis, envelope.version);
     } else {
       if (envelope.prevHash !== run.anchor.hash) {
         return inconsistent('prev_hash_mismatch');
@@ -284,13 +366,20 @@ export function verifyRunRecord(
       if (envelope.type === 'run_created') {
         return inconsistent('bad_genesis');
       }
-      const event = readWireEvent(envelope.type, envelope.payload);
-      if (event === undefined) {
-        return inconsistent('bad_envelope');
-      }
-      const applied = applyEvent(run, event);
-      if (applied !== undefined) {
-        return inconsistent(applied);
+      if (run.ledger !== undefined && isBudgetEventType(envelope.type)) {
+        const applied = applyBudget(run, run.ledger, envelope.type, envelope.payload);
+        if (applied !== undefined) {
+          return inconsistent(applied);
+        }
+      } else {
+        const event = readWireEvent(envelope.type, envelope.payload);
+        if (event === undefined) {
+          return inconsistent('bad_envelope');
+        }
+        const applied = applyEvent(run, event);
+        if (applied !== undefined) {
+          return inconsistent(applied);
+        }
       }
     }
     run.anchor = { seq, hash: parsed.sha256 };
@@ -329,13 +418,18 @@ export function verifyRunRecord(
 // Encoding
 // ---------------------------------------------------------------------------
 
-/** The first event and state of a new run, at audit time `at`. */
+/**
+ * The first event and state of a new run, at audit time `at`. The run's
+ * event schema version is fixed here: 1 unless `options` selects 2.
+ */
 export function encodeGenesis(
   genesis: RunGenesis,
   at: string,
   limits?: Partial<RunRecordLimits>,
+  options?: GenesisOptions,
 ): EncodeResult {
   const max = resolveLimits(limits);
+  const version = resolveGenesisOptions(options);
   const checked = readGenesisInput(genesis);
   if (checked === undefined) {
     return refused('bad_genesis');
@@ -343,7 +437,7 @@ export function encodeGenesis(
   if (!isTimestamp(at)) {
     return refused('bad_timestamp');
   }
-  const run = startBuilder(checked);
+  const run = startBuilder(checked, version);
   return finishWrite(run, 0, ZERO_HASH, 'run_created', genesisPayload(checked), at, max);
 }
 
@@ -364,6 +458,9 @@ export function encodeNext(
   if (!isTimestamp(at)) {
     return refused('bad_timestamp');
   }
+  if (isRecord(event) && event.type === 'budget') {
+    return encodeBudgetNext(run, event, at, max);
+  }
   const wire = readRecordEventInput(event);
   if (wire === undefined) {
     return refused('bad_event');
@@ -378,9 +475,52 @@ export function encodeNext(
   return finishWrite(next, run.eventCount, run.anchor.hash, wire.type, wire.payload, at, max);
 }
 
+/**
+ * A budget append: version 2 only. The record is encoded by the codec, then
+ * applied through the same `applyBudgetEvent` replay uses, to a copy of the
+ * run's ledger; the run itself is never changed.
+ */
+function encodeBudgetNext(
+  run: VerifiedRun,
+  event: Record<string, unknown>,
+  at: string,
+  max: RunRecordLimits,
+): EncodeResult {
+  const next = copyBuilder(run);
+  if (next.ledger === undefined || !hasExactKeys(event, ['record', 'type'])) {
+    return refused('bad_event');
+  }
+  let encoded: EncodedBudgetEvent;
+  try {
+    encoded = encodeBudgetEvent(event.record as BudgetRecord);
+  } catch (error) {
+    if (error instanceof TypeError) {
+      return refused('budget_inconsistent');
+    }
+    throw error;
+  }
+  if (applyBudget(next, next.ledger, encoded.type, encoded.payload) !== undefined) {
+    return refused('budget_inconsistent');
+  }
+  return finishWrite(next, run.eventCount, run.anchor.hash, encoded.type, encoded.payload, at, max);
+}
+
 // ---------------------------------------------------------------------------
-// Evidence for approval binding
+// Evidence for approval binding and budget
 // ---------------------------------------------------------------------------
+
+/** The run's event schema version. Throws for a run this module did not create. */
+export function eventSchemaVersionFor(run: VerifiedRun): EventSchemaVersion {
+  return metaOf(run).version;
+}
+
+/**
+ * The verified budget evidence of a version 2 run, or `undefined` for a
+ * version 1 run. Throws for a run this module did not create.
+ */
+export function budgetEvidenceFor(run: VerifiedRun): RunBudgetEvidence | undefined {
+  return metaOf(run).budget;
+}
 
 /**
  * The `approve` evidence for a verified run: `undefined` before
@@ -427,6 +567,10 @@ interface Builder {
   planDigest: string | undefined;
   binding: ApprovalBinding | undefined;
   rounds: number[];
+  version: EventSchemaVersion;
+  /** The replayed budget ledger; `undefined` exactly for version 1. */
+  ledger: BudgetLedger | undefined;
+  budgetRecords: BudgetRecord[];
 }
 
 /** A replayable event: its wire form and its lifecycle event. */
@@ -438,7 +582,7 @@ interface WireEvent {
   readonly binding?: ApprovalBinding;
 }
 
-function startBuilder(genesis: RunGenesis): Builder {
+function startBuilder(genesis: RunGenesis, version: EventSchemaVersion): Builder {
   return {
     genesis,
     position: Object.freeze({
@@ -454,10 +598,14 @@ function startBuilder(genesis: RunGenesis): Builder {
     planDigest: undefined,
     binding: undefined,
     rounds: [],
+    version,
+    ledger: version === BUDGET_EVENT_SCHEMA_VERSION ? createBudgetLedger() : undefined,
+    budgetRecords: [],
   };
 }
 
 function copyBuilder(run: VerifiedRun): Builder {
+  const meta = metaOf(run);
   return {
     genesis: run.genesis,
     position: run.position,
@@ -468,7 +616,40 @@ function copyBuilder(run: VerifiedRun): Builder {
     planDigest: run.planDigest,
     binding: run.binding,
     rounds: [...run.replayedRoundApprovals],
+    version: meta.version,
+    ledger: meta.budget?.ledger,
+    budgetRecords: meta.budget === undefined ? [] : [...meta.budget.records],
   };
+}
+
+/**
+ * Applies one version 2 budget event to `ledger` through the codec's
+ * incremental replay, which decodes the payload first. Any failure is one
+ * fixed reason; the codec's own failure code is not passed on.
+ */
+function applyBudget(
+  run: Builder,
+  ledger: BudgetLedger,
+  type: string,
+  payload: unknown,
+): 'budget_inconsistent' | undefined {
+  let step: BudgetStepResult;
+  try {
+    step = applyBudgetEvent(ledger, type, payload);
+  } catch (error) {
+    // The ledger throws only for inputs the decoder already excludes; fail
+    // closed rather than let recorded bytes raise an exception.
+    if (error instanceof TypeError) {
+      return 'budget_inconsistent';
+    }
+    throw error;
+  }
+  if (!step.ok) {
+    return 'budget_inconsistent';
+  }
+  run.ledger = step.ledger;
+  run.budgetRecords.push(step.record);
+  return undefined;
 }
 
 /**
@@ -521,7 +702,7 @@ function finishWrite(
 ): EncodeResult {
   const line = canonicalize({
     at,
-    event_schema_version: EVENT_SCHEMA_VERSION,
+    event_schema_version: run.version,
     payload,
     prev_hash: prevHash,
     seq,
@@ -578,6 +759,11 @@ function issue(run: Builder): VerifiedRun {
     binding: run.binding,
     replayedRoundApprovals: Object.freeze([...run.rounds]),
   });
+  const budget: RunBudgetEvidence | undefined =
+    run.ledger === undefined
+      ? undefined
+      : Object.freeze({ ledger: run.ledger, records: Object.freeze([...run.budgetRecords]) });
+  META.set(verified, Object.freeze({ version: run.version, budget }));
   ISSUED.add(verified);
   return verified;
 }
@@ -586,6 +772,14 @@ function assertIssued(run: VerifiedRun): void {
   if (!ISSUED.has(run)) {
     throw new TypeError('not a verified run');
   }
+}
+
+function metaOf(run: VerifiedRun): RunMeta {
+  const meta = ISSUED.has(run) ? META.get(run) : undefined;
+  if (meta === undefined) {
+    throw new TypeError('not a verified run');
+  }
+  return meta;
 }
 
 /**
@@ -655,6 +849,7 @@ function parseCanonical(
 
 interface Envelope {
   readonly at: string;
+  readonly version: EventSchemaVersion;
   readonly payload: Record<string, unknown>;
   readonly prevHash: string;
   readonly seq: number;
@@ -667,7 +862,7 @@ function readEnvelope(value: unknown): Envelope | undefined {
   }
   const { at, event_schema_version: version, payload, prev_hash: prevHash, seq, type } = value;
   if (
-    version !== EVENT_SCHEMA_VERSION ||
+    !isEventSchemaVersion(version) ||
     !isTimestamp(at) ||
     !isRecord(payload) ||
     !isDigest(prevHash) ||
@@ -678,7 +873,11 @@ function readEnvelope(value: unknown): Envelope | undefined {
   ) {
     return undefined;
   }
-  return { at, payload, prevHash, seq, type };
+  return { at, version, payload, prevHash, seq, type };
+}
+
+function isEventSchemaVersion(value: unknown): value is EventSchemaVersion {
+  return (EVENT_SCHEMA_VERSIONS as readonly unknown[]).includes(value);
 }
 
 function readGenesisPayload(payload: Record<string, unknown>): RunGenesis | undefined {
@@ -959,6 +1158,35 @@ function resolveLimits(limits: Partial<RunRecordLimits> | undefined): RunRecordL
     maxLogBytes: pick('maxLogBytes'),
     maxStateBytes: pick('maxStateBytes'),
   });
+}
+
+/**
+ * The run's event schema version from the genesis options: 1 when they or
+ * the key are absent. Throws `RangeError`, as for limits, for options that
+ * are not a plain object, for any own key other than `eventSchemaVersion`
+ * (symbols and `__proto__` included), and for a version other than 1 or 2.
+ * An inherited value is ignored.
+ */
+function resolveGenesisOptions(options: GenesisOptions | undefined): EventSchemaVersion {
+  if (options === undefined) {
+    return EVENT_SCHEMA_VERSION;
+  }
+  if (!isRecord(options)) {
+    throw new RangeError('run-record genesis options must be an object');
+  }
+  for (const key of Reflect.ownKeys(options)) {
+    if (key !== 'eventSchemaVersion') {
+      throw new RangeError('unknown run-record genesis option');
+    }
+  }
+  if (!Object.hasOwn(options, 'eventSchemaVersion')) {
+    return EVENT_SCHEMA_VERSION;
+  }
+  const version: unknown = options.eventSchemaVersion;
+  if (!isEventSchemaVersion(version)) {
+    throw new RangeError('unknown run-record event schema version');
+  }
+  return version;
 }
 
 function inconsistent(reason: RunRecordReason): RunRecordVerdict {
