@@ -1482,8 +1482,8 @@ test('genesis options are validated like limits', () => {
   assert.throws(() => encodeGenesis(GENESIS, AT, { other: 1 } as object, V2), RangeError);
 });
 
-test('deferred boundaries: no lifecycle gating and no refusal-to-pause pairing yet', () => {
-  // Lifecycle gating is a later slice: a budget event verifies in any state,
+test('deferred boundary: no lifecycle gating of non-refusal budget events yet', () => {
+  // Lifecycle gating is a later slice: a reservation verifies in any state,
   // a terminal one included, and leaves it unchanged.
   const afterAbort = chain([S.genesis(), S.bare('abort'), W.reserved('attempt-1')], 2);
   const cancelled = stateText(RUN_ID, 2, afterAbort.hashes[2] ?? '', {
@@ -1493,18 +1493,167 @@ test('deferred boundaries: no lifecycle gating and no refusal-to-pause pairing y
   assert.equal(verdict(afterAbort.lines, cancelled).ok, true);
   const encoded = write([{ type: 'abort' }, budget(B.reserved('attempt-1'))]);
   assert.equal(encoded.last.run.position.state, 'cancelled');
-  // Pairing is a later slice: a refusal with no pause verifies, and a pause
-  // need not follow a refusal or share its reason.
-  const unpaired = write([budget(B.refused('attempt-2'))]);
-  assert.equal(unpaired.last.run.position.state, 'planning');
-  assert.equal(verifyRunRecord(RUN_ID, concat(unpaired.lines), unpaired.last.state).ok, true);
-  const mismatched = write([
-    budget(B.refused('attempt-2')),
-    { type: 'budget_paused', reason: 'cost_not_estimable' },
-  ]);
-  assert.equal(mismatched.last.run.position.state, 'paused_for_human');
-  const paired = verifyRunRecord(RUN_ID, concat(mismatched.lines), mismatched.last.state);
-  assert.equal(paired.ok, true);
+});
+
+// ---------------------------------------------------------------------------
+// 0090: version 2 refusal and pause pairing
+// ---------------------------------------------------------------------------
+
+/** An OpenAI `cost_not_estimable` refusal with asserted evidence. */
+const unpricedRecord = (attemptId: string): BudgetRecord => ({
+  type: 'budget_refused',
+  provider: 'openai',
+  attemptId,
+  callType: 'plan',
+  reason: 'cost_not_estimable',
+  detail: 'model_unpriced',
+  evidence: 'asserted',
+  inputs: null,
+});
+const unpricedWire = (id: string): Step => ({
+  type: 'budget_refused',
+  payload: {
+    attempt_id: id,
+    call_type: 'plan',
+    detail: 'model_unpriced',
+    evidence: 'asserted',
+    inputs: null,
+    provider: 'openai',
+    reason: 'cost_not_estimable',
+  },
+});
+const pauseWire = (why: string): Step => ({ type: 'budget_paused', payload: { reason: why } });
+const pause = (why: 'budget_insufficient' | 'cost_not_estimable'): RecordEvent => ({
+  type: 'budget_paused',
+  reason: why,
+});
+
+test('pairing: each refusal reason pairs with its pause, in replay and on append', () => {
+  const cases: [BudgetRecord, Step, 'budget_insufficient' | 'cost_not_estimable'][] = [
+    [B.refused('attempt-2'), W.refused('attempt-2'), 'budget_insufficient'],
+    [unpricedRecord('attempt-2'), unpricedWire('attempt-2'), 'cost_not_estimable'],
+  ];
+  for (const [record, wire, why] of cases) {
+    const written = write([budget(record), pause(why)]);
+    assert.equal(written.last.run.position.state, 'paused_for_human', why);
+    const { lines, hashes } = chain([S.genesis(), wire, pauseWire(why)], 2);
+    written.lines.forEach((line, i) => {
+      assert.deepEqual(line, log(lines[i] ?? ''), `${why} ${String(i)}`);
+    });
+    const state = stateText(RUN_ID, 2, hashes[2] ?? '', { state: 'paused_for_human', round: 0 });
+    assert.deepEqual(written.last.state, enc(state), why);
+    const v = verdict(lines, state);
+    assert.ok(v.ok, why);
+    assert.deepEqual(v.run, written.last.run);
+    assert.deepEqual(budgetEvidenceFor(v.run)?.records, [record]);
+  }
+});
+
+test('pairing: a log may end at the refusal; only the matching pause may follow', () => {
+  const head = write([{ type: 'plan_ready', planDigest: PLAN_DIGEST }, budget(B.refused('a-2'))]);
+  // The refusal does not move the position.
+  assert.equal(head.last.run.position.state, 'awaiting_plan_approval');
+  const { lines, hashes } = chain([S.genesis(), S.planReady(), W.refused('a-2')], 2);
+  const tailState = stateText(RUN_ID, 2, hashes[2] ?? '', {
+    state: 'awaiting_plan_approval',
+    round: 0,
+  });
+  assert.deepEqual(head.last.state, enc(tailState));
+  // Reread the tail from bytes, then append from the reread run.
+  const reread = verifyRunRecord(RUN_ID, concat(head.lines), head.last.state);
+  assert.ok(reread.ok);
+  assert.deepEqual(reread.run, head.last.run);
+  assert.deepEqual(verdict(lines, tailState), reread);
+  const refusals: [RecordEvent, string][] = [
+    [pause('cost_not_estimable'), 'budget_inconsistent'],
+    [{ type: 'plan_approved', binding: BINDING }, 'budget_inconsistent'],
+    [{ type: 'abort' }, 'budget_inconsistent'],
+    [{ type: 'process_died' }, 'budget_inconsistent'],
+    [budget(B.reserved('attempt-1')), 'budget_inconsistent'],
+    [budget(B.refused('a-3')), 'budget_inconsistent'],
+  ];
+  for (const run of [head.last.run, reread.run]) {
+    for (const [event, code] of refusals) {
+      assert.deepEqual(encodeNext(run, event, AT), refusedWith(code), event.type);
+    }
+    const paused = encodeNext(run, pause('budget_insufficient'), AT);
+    assert.ok(paused.ok);
+    assert.equal(paused.run.position.state, 'paused_for_human');
+    const all = verifyRunRecord(RUN_ID, concat([...head.lines, paused.line]), paused.state);
+    assert.ok(all.ok);
+    assert.deepEqual(all.run, paused.run);
+  }
+});
+
+test('pairing: replay refuses unpaired, intervening and mismatched events', () => {
+  const g = S.genesis();
+  const insufficient = W.refused('a-2');
+  const unpriced = unpricedWire('a-2');
+  const pauseI = pauseWire('budget_insufficient');
+  const pauseC = pauseWire('cost_not_estimable');
+  const cases: [string, Step[]][] = [
+    ['bare pause', [g, pauseI]],
+    ['bare pause after a reservation', [g, W.reserved('attempt-1'), pauseC]],
+    ['second pause', [g, insufficient, pauseI, pauseI]],
+    ['mismatched reason', [g, insufficient, pauseC]],
+    ['mismatched reason, cost', [g, unpriced, pauseI]],
+    ['intervening lifecycle', [g, insufficient, S.planReady(), pauseI]],
+    ['intervening abort', [g, insufficient, S.bare('abort')]],
+    ['intervening reservation', [g, insufficient, W.reserved('attempt-1')]],
+    ['intervening refusal', [g, insufficient, unpricedWire('a-3')]],
+    ['refusal when cancelled', [g, S.bare('abort'), insufficient]],
+    ['refusal when interrupted', [g, S.bare('process_died'), insufficient]],
+    ['refusal when paused', [g, insufficient, pauseI, unpricedWire('a-3')]],
+  ];
+  const expected = { ok: false, code: 'run_record_inconsistent', reason: 'budget_inconsistent' };
+  for (const [name, steps] of cases) {
+    // Re-chained: every seq and prev_hash is right, so only replay can refuse.
+    assert.deepEqual(verdict(chain(steps, 2).lines, undefined), expected, name);
+  }
+  // The valid prefixes stop only at the missing state.
+  assert.equal(reason(chain([g, insufficient], 2).lines, undefined), 'missing_state');
+  assert.equal(reason(chain([g, unpriced, pauseC], 2).lines, undefined), 'missing_state');
+  assert.equal(reason(chain([g, insufficient, pauseI], 2).lines, undefined), 'missing_state');
+});
+
+test('pairing: the encoder refuses a bare pause and a refusal that could not pause', () => {
+  const fresh = write([]);
+  const inconsistentAppend = refusedWith('budget_inconsistent');
+  for (const why of ['budget_insufficient', 'cost_not_estimable'] as const) {
+    assert.deepEqual(encodeNext(fresh.last.run, pause(why), AT), inconsistentAppend);
+  }
+  const reserved = write([budget(B.reserved('attempt-1'))]);
+  assert.deepEqual(
+    encodeNext(reserved.last.run, pause('budget_insufficient'), AT),
+    refusedWith('budget_inconsistent'),
+  );
+  // Terminal or interrupted: the lifecycle would refuse the pause.
+  for (const end of ['abort', 'process_died'] as const) {
+    const ended = write([{ type: end }]);
+    for (const record of [B.refused('a-2'), unpricedRecord('a-2')]) {
+      assert.deepEqual(
+        encodeNext(ended.last.run, budget(record), AT),
+        refusedWith('budget_inconsistent'),
+        end,
+      );
+    }
+    assert.deepEqual(budgetEvidenceFor(ended.last.run)?.records, []);
+  }
+  const paused = write([budget(B.refused('a-2')), pause('budget_insufficient')]);
+  assert.deepEqual(
+    encodeNext(paused.last.run, budget(unpricedRecord('a-3')), AT),
+    refusedWith('budget_inconsistent'),
+  );
+});
+
+test('pairing: version 1 keeps a standalone budget_paused', () => {
+  const one = write([pause('cost_not_estimable')], { eventSchemaVersion: 1 });
+  assert.equal(one.last.run.position.state, 'paused_for_human');
+  const v = verifyRunRecord(RUN_ID, concat(one.lines), one.last.state);
+  assert.ok(v.ok);
+  const { lines, hashes } = chain([S.genesis(), pauseWire('budget_insufficient')]);
+  const state = stateText(RUN_ID, 1, hashes[1] ?? '', { state: 'paused_for_human', round: 0 });
+  assert.equal(verdict(lines, state).ok, true);
 });
 
 test('a lifecycle-only version 2 run replays exactly like version 1', () => {
