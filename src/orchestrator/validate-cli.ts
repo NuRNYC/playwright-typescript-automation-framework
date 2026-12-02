@@ -80,6 +80,12 @@ export interface ValidateResult {
 export interface OperatorConfig {
   readonly vaultRoot: string;
   readonly taskFolder: string;
+  /**
+   * The optional `planning` section (ADR-0014 section 8, Phase 2), kept
+   * unparsed here; only the planning commands read it, through
+   * `parsePlanningConfig` (planning-config.ts). Absent when not configured.
+   */
+  readonly planning?: unknown;
 }
 
 export function runValidate(argv: readonly string[], deps: ValidateDeps): ValidateResult {
@@ -224,8 +230,13 @@ type ConfigOutcome =
   | { readonly ok: false; readonly code: 'config-invalid-json' | 'config-invalid' };
 
 const CONFIG_KEYS = ['taskFolder', 'vaultRoot', 'version'] as const;
+/** The one optional key (Phase 2 planning), validated by its own parser. */
+const OPTIONAL_CONFIG_KEY = 'planning';
 
-/** JSON version 1: exactly `version`, `vaultRoot` and `taskFolder`. */
+/**
+ * JSON version 1: exactly `version`, `vaultRoot` and `taskFolder`, plus the
+ * optional `planning` section, which is returned unparsed.
+ */
 export function parseConfig(bytes: Uint8Array): ConfigOutcome {
   let value: unknown;
   try {
@@ -238,11 +249,16 @@ export function parseConfig(bytes: Uint8Array): ConfigOutcome {
     return { ok: false, code: 'config-invalid' };
   }
   const record = value as Record<string, unknown>;
-  const keys = Object.keys(record).sort();
+  const keys = Object.keys(record)
+    .filter((key) => key !== OPTIONAL_CONFIG_KEY)
+    .sort();
   if (keys.length !== CONFIG_KEYS.length || keys.some((key, i) => key !== CONFIG_KEYS[i])) {
     return { ok: false, code: 'config-invalid' };
   }
   const { version, vaultRoot, taskFolder } = record;
+  const planning: unknown = Object.hasOwn(record, OPTIONAL_CONFIG_KEY)
+    ? record[OPTIONAL_CONFIG_KEY]
+    : undefined;
   if (
     version !== 1 ||
     typeof vaultRoot !== 'string' ||
@@ -252,7 +268,10 @@ export function parseConfig(bytes: Uint8Array): ConfigOutcome {
   ) {
     return { ok: false, code: 'config-invalid' };
   }
-  return { ok: true, value: { vaultRoot, taskFolder } };
+  return {
+    ok: true,
+    value: planning === undefined ? { vaultRoot, taskFolder } : { vaultRoot, taskFolder, planning },
+  };
 }
 
 /** A relative path with at least one component and no empty, `.` or `..` component. */

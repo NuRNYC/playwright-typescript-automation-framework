@@ -2746,6 +2746,180 @@ function roundFileRefusal(
 }
 
 // ---------------------------------------------------------------------------
+// Run artifacts (Phase 2 planning evidence)
+// ---------------------------------------------------------------------------
+
+/** The artifact names a run directory may hold besides the record files. */
+export const RUN_ARTIFACT_NAME = /^(?:plan-request|plan-response-[1-3]|credential-search)\.json$/;
+
+/** Bytes per artifact. */
+export const MAX_RUN_ARTIFACT_BYTES = 2 * 1024 * 1024;
+
+export const RUN_ARTIFACT_CODES = Object.freeze([
+  /** The name is not an allowed artifact name, or the bytes are out of bounds. */
+  'artifact_invalid',
+  /** Something already exists at the artifact path; it is kept. */
+  'artifact_exists',
+  /** The file written did not read back as the bytes given. */
+  'artifact_unverified',
+] as const);
+export type RunArtifactCode = (typeof RUN_ARTIFACT_CODES)[number];
+
+export type RunArtifactResult =
+  | { readonly ok: true; readonly value: { readonly sha256: string } }
+  | StoreRefusal
+  | { readonly ok: false; readonly code: RunArtifactCode };
+
+/**
+ * Writes one evidence artifact into a verified run directory under the
+ * lock: created exclusively (`0600`), read back with the bounded,
+ * owner-only, no-follow read, then the file and directory are fsynced.
+ * Never overwrites; the caller scans the bytes before writing (ADR-0014
+ * section 10). Appends no event.
+ */
+export function writeRunArtifact(
+  lock: TaskLock,
+  runId: string,
+  name: string,
+  bytes: Uint8Array,
+): RunArtifactResult {
+  if (!isRunId(runId)) {
+    return refuse('invalid_id');
+  }
+  if (
+    typeof name !== 'string' ||
+    !RUN_ARTIFACT_NAME.test(name) ||
+    !(bytes instanceof Uint8Array) ||
+    bytes.length > MAX_RUN_ARTIFACT_BYTES
+  ) {
+    return { ok: false, code: 'artifact_invalid' };
+  }
+  const own = new Uint8Array(bytes);
+  const ls = LOCKS.get(lock);
+  if (ls === undefined || !ls.live) {
+    return refuse('lock_lost');
+  }
+  const st = ls.store;
+  const { fs, uid } = st;
+  const runDir = join(st.root, 'runs', ls.taskId, runId);
+  const path = join(runDir, name);
+  try {
+    if (!confirmLock(ls)) {
+      return refuse('lock_lost');
+    }
+    if (!rootStillSafe(st)) {
+      return refuse('store_invalid');
+    }
+    const read = readVerified(st, ls.taskId, runId);
+    if (!read.ok) {
+      return read;
+    }
+    if (fs.lstat(path) !== undefined) {
+      return { ok: false, code: 'artifact_exists' };
+    }
+    if (!sameDirectory(fs, runDir, read.value.runDirIdentity, uid)) {
+      return inconsistent('changed_during_read');
+    }
+    const want = { bytes: own, digest: sha256(own) };
+    if (!createPlanFile(fs, path, own, uid)) {
+      return { ok: false, code: 'artifact_exists' };
+    }
+    const check = inspectExactFile(fs, path, uid, want, MAX_RUN_ARTIFACT_BYTES);
+    if (check.kind !== 'identical') {
+      return { ok: false, code: 'artifact_unverified' };
+    }
+    syncPlanFile(fs, path, check.identity, uid);
+    syncDirectory(fs, runDir);
+    if (!confirmLock(ls)) {
+      return refuse('lock_lost');
+    }
+    return { ok: true, value: Object.freeze({ sha256: want.digest }) };
+  } catch {
+    return refuse('write_failed');
+  }
+}
+
+/** One file of a run directory, for the credential search. */
+export interface RunFile {
+  readonly name: string;
+  readonly bytes: Uint8Array;
+}
+
+/**
+ * Every file in a verified run directory, read under the lock with the
+ * bounded, owner-only, no-follow read: the record files, the plan and round
+ * files and the artifacts. Any other entry, an unsafe or unreadable file,
+ * more than `TASK_RUN_LIMITS.maxEntries` entries, or a listing that changes
+ * refuses the whole read, so a search over the result is never partial.
+ */
+export function readRunFilesForSearch(
+  lock: TaskLock,
+  runId: string,
+): { readonly ok: true; readonly value: readonly RunFile[] } | StoreRefusal {
+  if (!isRunId(runId)) {
+    return refuse('invalid_id');
+  }
+  const ls = LOCKS.get(lock);
+  if (ls === undefined || !ls.live) {
+    return refuse('lock_lost');
+  }
+  const st = ls.store;
+  const runDir = join(st.root, 'runs', ls.taskId, runId);
+  try {
+    if (!confirmLock(ls)) {
+      return refuse('lock_lost');
+    }
+    if (!rootStillSafe(st)) {
+      return refuse('store_invalid');
+    }
+    const verified = readVerified(st, ls.taskId, runId);
+    if (!verified.ok) {
+      return verified;
+    }
+    const names = listEntries(st.fs, runDir);
+    if (names === undefined) {
+      return inconsistent('unsafe_entry');
+    }
+    const files: RunFile[] = [];
+    for (const name of names) {
+      const max = searchLimit(name);
+      if (max === undefined) {
+        return inconsistent('unsafe_entry');
+      }
+      const read = readRunFile(st, ls.taskId, runId, name, max);
+      if (!read.ok) {
+        return 'kind' in read ? inconsistent('unreadable') : read;
+      }
+      files.push(Object.freeze({ name, bytes: read.bytes }));
+    }
+    const after = listEntries(st.fs, runDir);
+    if (after === undefined || !sameNames(names, after) || !confirmLock(ls)) {
+      return inconsistent('changed_during_read');
+    }
+    return { ok: true, value: Object.freeze(files) };
+  } catch {
+    return inconsistent('unreadable');
+  }
+}
+
+/** The read bound of each file a run directory may hold; `undefined` for any other name. */
+function searchLimit(name: string): number | undefined {
+  if (name === EVENTS_NAME) {
+    return RUN_RECORD_LIMITS.maxLogBytes;
+  }
+  if (name === STATE_NAME) {
+    return RUN_RECORD_LIMITS.maxStateBytes;
+  }
+  if (name === PLAN_NAME) {
+    return MAX_PLAN_BYTES;
+  }
+  if (/^round-[0-2]\.(?:canonical|evidence)\.json$/.test(name)) {
+    return ROUND_EVIDENCE_LIMITS.maxInstructionBytes;
+  }
+  return RUN_ARTIFACT_NAME.test(name) ? MAX_RUN_ARTIFACT_BYTES : undefined;
+}
+
+// ---------------------------------------------------------------------------
 // Reading
 // ---------------------------------------------------------------------------
 
