@@ -4,6 +4,11 @@
  *
  *   node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON scripts/orchestrator-demo.ts walkthrough "$(mktemp -d)"
  *
+ * Phase 2 planning with a synthetic credential and a fake transport (no
+ * Keychain, no network; `src/orchestrator/planning-demo.ts`):
+ *
+ *   node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON scripts/orchestrator-demo.ts plan-walkthrough "$(mktemp -d)"
+ *
  * Step by step, in one fixture directory (`<fixture>` must be absolute):
  *
  *   ... orchestrator-demo.ts init <fixture>
@@ -33,9 +38,11 @@ import {
   runWalkthrough,
   type DemoOutput,
 } from '../src/orchestrator/offline-demo.ts';
+import { runPlanWalkthrough } from '../src/orchestrator/planning-demo.ts';
 
 const USAGE = [
   'usage: orchestrator-demo.ts walkthrough <fixture-dir>',
+  '       orchestrator-demo.ts plan-walkthrough <fixture-dir>',
   '       orchestrator-demo.ts init|status|show-plan|continue <fixture-dir>',
   '       orchestrator-demo.ts approve <fixture-dir> <plan-digest>',
   '       orchestrator-demo.ts show-round <fixture-dir> <round>',
@@ -75,8 +82,18 @@ function usage(): DemoOutput {
   return { exitCode: 2, lines: USAGE };
 }
 
-const result = fixture === '' && command !== undefined ? usage() : run();
-for (const line of result.lines) {
-  console.log(line);
+function print(result: DemoOutput): void {
+  for (const line of result.lines) {
+    console.log(line);
+  }
+  process.exitCode = result.exitCode;
 }
-process.exitCode = result.exitCode;
+
+if (command === 'plan-walkthrough' && fixture !== '' && rest.length === 0) {
+  void runPlanWalkthrough(fixture, repositoryRoot).then(print, () => {
+    console.log('demo error: outcome unknown');
+    process.exitCode = 1;
+  });
+} else {
+  print(fixture === '' && command !== undefined ? usage() : run());
+}
