@@ -256,7 +256,7 @@ function underLock(
 // The note
 // ---------------------------------------------------------------------------
 
-type NoteRead =
+export type NoteRead =
   | {
       readonly ok: true;
       readonly taskId: string;
@@ -270,7 +270,10 @@ type NoteRead =
  * read-only boundary and validates it. `readTaskNote` requires the note's
  * real path to equal the path read, so that path is the resolved path.
  */
-function readNote(deps: ApprovePlanDeps, task: string): NoteRead {
+export function readNote(
+  deps: Pick<ApprovePlanDeps, 'fs' | 'config' | 'uid' | 'cwd'>,
+  task: string,
+): NoteRead {
   const folder = resolveTaskFolder(
     deps.fs,
     deps.config.vaultRoot,

@@ -2219,7 +2219,7 @@ test('invalid createRun options are refused before any file-system call', (t) =>
     [],
     [2],
     { eventSchemaVersion: 0 },
-    { eventSchemaVersion: 3 },
+    { eventSchemaVersion: 4 },
     { eventSchemaVersion: '2' },
     { eventSchemaVersion: 2n },
     { eventSchemaVersion: undefined },
@@ -2727,6 +2727,7 @@ test('existing store codes keep their order; budget refusals carry fixed codes o
       'plan_publication_required',
       'options_invalid',
       'budget_append_required',
+      'round_publication_required',
     ],
   );
   assert.deepEqual(
@@ -2741,6 +2742,7 @@ test('existing store codes keep their order; budget refusals carry fixed codes o
       'plan_file_changed',
       'plan_invalid',
       'plan_not_canonical',
+      'round_file_changed',
     ],
   );
   const budgetCodes = ['anchor_moved', 'version_mismatch', 'not_recorded', 'outcome_unknown'];
@@ -2753,7 +2755,7 @@ test('existing store codes keep their order; budget refusals carry fixed codes o
   const results: (BudgetAppendResult | StoreResult<unknown>)[] = [
     appendBudgetEvent(lock, basis, RESERVE, AT[1]),
     appendBudgetEvent(lock, basis, null as never, AT[1]),
-    createRun(lock, GENESIS, AT[0], { eventSchemaVersion: 3 } as never),
+    createRun(lock, GENESIS, AT[0], { eventSchemaVersion: 4 } as never),
     appendEvent(lock, RUN_ID, RESERVE, AT[1]),
   ];
   for (const result of results) {
@@ -2767,4 +2769,25 @@ test('existing store codes keep their order; budget refusals carry fixed codes o
           (BUDGET_APPEND_CODES as readonly string[]).includes(result.code)),
     );
   }
+});
+
+test('a version 3 run takes budget events with the version 2 rules', (t) => {
+  const root = tempRoot(t);
+  const lock = lockFor(openStore(root));
+  value(createRun(lock, GENESIS, AT[0], { eventSchemaVersion: 3 }));
+  const basis = value(readRunForDecision(lock, RUN_ID));
+  assert.equal(eventSchemaVersionFor(basis), 3);
+  const first = appended(appendBudgetEvent(lock, basis, RESERVE, AT[1]));
+  const second = appended(appendBudgetEvent(lock, first.run, SETTLE, AT[2]));
+  assert.equal(second.run.eventCount, 3);
+  const kinds = budgetEvidenceFor(value(readRunForDecision(lock, RUN_ID)))?.records.map(
+    (record) => record.type,
+  );
+  assert.deepEqual(kinds, ['budget_reserved', 'budget_settled']);
+  // A settlement with no reservation is still the ledger's refusal.
+  assert.equal(
+    code(appendBudgetEvent(lock, second.run, claudeSettled('inv-9'), AT[2])),
+    'encode_refused/budget_inconsistent',
+  );
+  value(releaseTaskLock(lock));
 });

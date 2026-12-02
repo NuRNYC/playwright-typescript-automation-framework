@@ -775,7 +775,11 @@ never passed on verbatim, to any child or to anything a child runs.
   from reading the tools, not from observation. The npm part is to be
   shown by the Phase 1 fixture test; the `git` part in Phase 3b; the
   Claude part by the Phase 3a probe, which uses this `PATH`. None has
-  been run. If any of them fails, the affected phase stays blocked, and
+  been run. _(Clarification — proposed, 2026-12-01.)_ The npm part has
+  since been shown on macOS with npm `11.19.1` and Node `v24.22.3`: the
+  fixture test runs npm through `<run>/bin/npm/npm` and records the outer
+  and nested script `PATH` values exactly (section 13). Linux is not yet
+  observed. If any of them fails, the affected phase stays blocked, and
   the remedy is a revised list of trusted directories. The caller's full
   `PATH` is never the fallback.
 
@@ -862,9 +866,16 @@ documentation on scripts and config, and from the source of the npm
 `@npmcli/run-script` `10.0.4`, `lib/make-spawn-args.js`,
 `lib/set-path.js`, `lib/package-envs.js`). It is not yet confirmed by
 observation; the Phase 1 fixture test below does that. A different npm
-version needs the review repeated.
+version needs the review repeated. _(Clarification — proposed,
+2026-12-01.)_ The fixture test has since observed the outer and nested
+script environments on macOS with npm `11.19.1` and Node `v24.22.3`. It
+found the names below plus those added in parts 2 and 4, each recorded
+with its source and, where it depends on the platform, its platform.
+The Ubuntu CI fixture observed the same npm and Node versions, with
+`PWD` as the only shell-added name in both scripts.
 
-A script's environment has three parts.
+A script's environment has four parts _(clarification — proposed,
+2026-12-01; previously three)_.
 
 1. **Inherited from the controlled npm environment.** npm copies its own
    process environment into every script. That environment is exactly the
@@ -893,15 +904,41 @@ A script's environment has three parts.
      variable. Other values from a configuration file would, for example a
      proxy URL holding a password. That is why every configuration file
      must be empty or absent (above).
-   - `EDITOR` and `NODE_OPTIONS` only when the `editor` or `node-options`
-     setting is configured. Neither is set here, because every
+   - `EDITOR`, always _(clarification — proposed, 2026-12-01; previously
+     "only when configured")_: npm exports its `editor` setting even when
+     no layer sets it, so its default is present (`vi` when `EDITOR` and
+     `VISUAL` are unset, as here). `NODE_OPTIONS` appears only when the
+     `node-options` setting is configured, and it is not, because every
      configuration layer is fixed.
+   - _(Clarification — proposed, 2026-12-01.)_ `npm_config_*` values for
+     five settings npm re-exports although no layer sets them, observed
+     with npm `11.19.1`: `npm_config_allow_scripts` and
+     `npm_config_noproxy` (empty), `npm_config_init_module`
+     (`<run>/npm/home/.npm-init.js`, in the per-run home),
+     `npm_config_prefix` (npm's own install prefix) and
+     `npm_config_user_agent` (npm and Node versions, platform and
+     architecture). None comes from a configuration file.
 3. **`PATH` rewritten by npm.** npm puts in front of the constructed
    `PATH` (above):
    - `node_modules/.bin` in the worktree;
    - `node_modules/.bin` in **every ancestor directory** of the worktree,
      up to the file-system root;
    - npm's bundled `node-gyp-bin` directory.
+4. **Added by the script shell and the platform** _(clarification —
+   proposed, 2026-12-01)_. These names come from neither npm nor the
+   orchestrator, so each is accepted only for its source and platform:
+   - the shell npm runs each script with: on macOS, `PWD` (the package
+     directory), `SHLVL` (`1`, and `2` in a nested `npm run`) and `_` (the
+     program the shell last ran, `<run>/bin/npm/node`);
+   - the operating system: on macOS, `__CF_USER_TEXT_ENCODING`, which
+     CoreFoundation adds to every process
+     (`0x<uid>:0x<script>:0x<region>`).
+
+   They carry no operator configuration or credential. On Ubuntu CI, both the
+   outer and nested scripts held `PWD` (the package directory) from the
+   shell and no platform-added names.
+   The code keeps these lists, by source and platform, in
+   `NPM_SCRIPT_ENV_ADDED` (`src/orchestrator/child-env.ts`).
 
 **How no operator credential or user configuration reaches a script:**
 
@@ -914,7 +951,10 @@ A script's environment has three parts.
   `npm_config_*` variable. The only settings that differ from npm's
   defaults are therefore the constants, which part 1 already holds. So the
   `npm_config_*` values in part 2 are the constants plus npm's own paths
-  and version.
+  and version. _(Clarification — proposed, 2026-12-01.)_ npm also
+  re-exports the five settings listed in part 2 and its `editor` default;
+  their observed values are empty strings, a per-run path, npm's own
+  prefix, a version string and `vi`.
 - Nested `npm run` commands inside `verify` inherit the same script
   environment, including `npm_config_userconfig` and
   `npm_config_globalconfig`, so they read the same empty files. Their
@@ -1252,6 +1292,28 @@ change.
 | Any changed path whose parent directory resolves outside the worktree through a symlink | Always a violation (symlink escape).                                      |
 | Submodule (gitlink) change                                                              | Always a violation.                                                       |
 
+**Copy provenance** _(clarification — proposed, 2026-12-01)_. The rule
+for a copy stays: its source and its destination must both be allowed.
+Two inventories cannot establish that a file was copied: a copy leaves
+its source unchanged, so the diff shows only the destination, which is
+checked like any added file. That destination check is **not** source
+authorization, and copies are not inferred from equal content. A rename
+appears as a deletion plus an addition, so both of its paths are checked
+anyway. Checking a copy's source needs copy provenance: a record naming
+the destination, its source and whether the record is verified.
+
+- With provenance, a claimed copy whose record is missing or not
+  verified, whose source is missing or was not in the previous
+  inventory, or whose destination is not a file the child added or
+  modified, blocks the run as unclear origin. A verified claim has its
+  source authorized like a child change, and its destination already is.
+- Without provenance, the policy reports copy sources as **not
+  established**; it never reports them as authorized.
+- Phase 1 evidence boundary: provenance is a supplied input, and Phase 1
+  tests use synthetic records only. Which component records copies, and
+  how its records are verified, is not yet defined; live provenance
+  integration stays pending until that contract is.
+
 **Normalization and fail-closed rules.** A changed path is decoded as
 strict UTF-8 and must be NFC. It must not contain `..` segments. Its parent
 directory, resolved with `realpath` and never following the changed entry
@@ -1480,7 +1542,13 @@ Phase 1 unit tests must cover:
 - protected paths against wildcard and literal entries;
 - every change class in section 9: symlinks have no exception; a symlink
   escape blocks the run, including a baseline symlink resolving outside the
-  worktree;
+  worktree; _(clarification — proposed, 2026-12-01)_ with synthetic copy
+  provenance, a verified copy claim has both its source and its
+  destination checked, a source outside the scope blocks even when the
+  destination is allowed, and a claimed copy with missing or unverified
+  provenance blocks; without provenance, copy sources are reported as not
+  established, never as authorized. Live provenance stays pending;
+
 - origin _(revision — proposed)_:
   - child changes in ignored and generated-output paths are checked
     against `allowed_paths`;
@@ -1522,6 +1590,11 @@ Phase 1 unit tests must cover:
     `~/.npmrc` is used. It passes only if:
     - every recorded name is either in the direct-child list or in the
       npm-created list above, and an unknown name fails the test;
+      _(clarification — proposed, 2026-12-01)_ "the npm-created list"
+      includes the part 2 additions, and the part 4 names count only for
+      their source and the platform under test. On macOS and Linux CI each
+      part 4 name listed for the platform must be present with its
+      recorded value, and every other name still fails;
     - no canary value appears in any recorded value, in npm's output or in
       the per-run npm folder;
     - no `npm_config_*` value names the synthetic operator home or its
@@ -1609,11 +1682,19 @@ Phase 1 unit tests must cover:
   are unchanged after every run;
 - interrupted recovery;
 - event log and resume _(revision — proposed)_, each offline against a
-  temporary run directory:
+  temporary run directory. _(Clarification — proposed, 2026-12-01.)_ The
+  `resume` command, and every assertion about it below, is deferred until
+  its semantics are defined (section 3: `interrupted` accepts only
+  `abort`, and resume is not yet defined); no placeholder `resume` command
+  is added. Phase 1 shows interruption, anchored replay and the refusal
+  of an inconsistent record through the implemented entry points:
+  `approve` and `approve-round` refuse, and `status`, `show-plan` and
+  `show-round` report the inconsistency instead of a state.
   - **missing final event:** the last complete event is removed from
-    `events.jsonl`, leaving a valid prefix; `resume`, `approve` and
-    `approve-round` refuse with `run_record_inconsistent` because the log
-    end no longer matches the anchor, and nothing is appended;
+    `events.jsonl`, leaving a valid prefix; `resume` _(deferred, above)_,
+    `approve` and `approve-round` refuse with `run_record_inconsistent`
+    because the log end no longer matches the anchor, and nothing is
+    appended;
   - a changed final event, a changed or removed middle event, a sequence
     gap, a torn trailing line, an extra event beyond the anchor, and a
     missing or malformed `state.json` each refuse the same way;
@@ -1735,6 +1816,12 @@ deployment. The maintainer approves every merge.
 | 14  | The constructed `PATH` (section 6) _(revision — proposed)_: the approved absolute paths of `git`, `node`, `npm` and `claude`, kept in the operator's per-user configuration; whether npm `11.19.1` runs through a per-run symlink; whether `/usr/bin/git` and Claude Code work with `<run>/bin/…:/usr/bin:/bin`; whether Claude Code `2.1.332` completes the probed operations with no `node` on `PATH`, and whether a marker `node` runs in the instrumented case, recorded as two separate observations scoped to that version and those operations; read-only inspection shows only that its launcher is a native executable needing no `node` to start, and an absent marker cannot show that Claude Code never searched for `node` (Phase 3a criterion 8) _(revision — proposed)_; and how the Phase 1 fixture test locates the approved npm without reading the caller's `PATH`. | Until the npm part passes the Phase 1 fixture test, Phase 1 is not accepted and no phase runs npm in a worktree. Until the Claude part passes the Phase 3a probe and the `git` part is shown, Phase 3 is blocked. The caller's full `PATH` is never the fallback. | Approve the trusted-directory lists and record the approved tool paths. If a tool needs a further directory, that is a revision of this list, reviewed on its own.                                                                                                                                                                                          |
 | 15  | **Tool integrity** _(revision — proposed)_: how the approved tools, and every file they load, are protected from modification by the operator's own processes, including the Claude Code child and npm scripts running child-written code. Tool validation (section 6) accepts operator-owned tools, and Node, npm and Claude Code are currently installed under the operator's home, so a same-user child can modify them. This is separate from containment (open question 11).                                                                                                                                                                                                                                                                                                                                                                                                      | Without protection, a compromised or malicious child could alter a tool, or a file it loads, that a later child, a later run or the operator then uses. Phase 3 is blocked. No runtime evidence exists.                                                           | Choose a method and verify it before Phase 3b. `root`-owned tools address this only if each tool's whole installation and every directory above it are `root`-owned and not writable by the operator. OS-level isolation that keeps the child's writes inside the worktree would also address it. `root`-owned tools alone do not resolve open question 11. |
 | 16  | Whether, and how, the orchestrator may write run status back into the task note without losing a concurrent edit by an editor or sync client _(revision — proposed)_.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  | Until decided, the note is read-only and progress is seen through `orchestrate status` and the summary note. This changes the original status-mirroring design.                                                                                                   | Keep write-back deferred, or approve a candidate mechanism together with a recorded test in which an editor saves during every step of the write.                                                                                                                                                                                                           |
+
+_(Clarification — proposed, 2026-12-01.)_ Open question 12: the section 6
+script-environment description is confirmed on macOS by the Phase 1
+fixture test (npm `11.19.1`, Node `v24.22.3`), with the additions in
+section 6 parts 2 and 4. The Ubuntu CI `checks` job also demonstrated
+the outer and nested script environments with the same npm and Node versions. Whether npm reads operator configuration in Phase 3b stays open.
 
 ## Consequences
 

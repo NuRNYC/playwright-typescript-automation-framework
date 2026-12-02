@@ -15,6 +15,7 @@ import {
   MAX_MODE,
   compareUtf8,
   diffInventories,
+  isValidatedInventory,
   validateInventory,
   type Inventory,
   type InventoryLimits,
@@ -711,4 +712,24 @@ test('only validated inventories can be diffed', () => {
   const forged = { entries: [...inventory.entries] } as Inventory;
   assert.throws(() => diffInventories(forged, inventory), TypeError);
   assert.throws(() => diffInventories(inventory, forged), TypeError);
+});
+
+test('only inventories issued by validateInventory are recognised as validated', () => {
+  const result = validateInventory([]);
+  assert.ok(result.ok);
+  assert.equal(isValidatedInventory(result.inventory), true);
+  // A structural copy, or anything else, is not issued.
+  for (const other of [{ ...result.inventory }, { entries: [] }, null, undefined, 1, 'x', []]) {
+    assert.equal(isValidatedInventory(other), false);
+  }
+  // No property of the value is read.
+  const trap = new Proxy(
+    {},
+    {
+      get: () => {
+        throw new Error('read');
+      },
+    },
+  );
+  assert.equal(isValidatedInventory(trap), false);
 });

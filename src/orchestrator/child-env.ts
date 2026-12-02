@@ -82,22 +82,20 @@ export type ChildEnvRefusalCode = (typeof CHILD_ENV_REFUSALS)[number];
  * Variables npm itself creates for the scripts it launches (section 6,
  * "Environment of npm-launched scripts", part 2).
  *
- * This is a modeled list, NOT verified by observation. It comes from the
- * npm documentation and a source reading of npm `11.19.1`
- * (`@npmcli/config` `10.12.0`, `@npmcli/run-script` `10.0.4`), as recorded
- * in ADR-0014. The Phase 1 fixture test that runs the installed npm is what
- * will confirm it; a different npm version needs the review repeated.
+ * Modeled from the npm documentation and a source reading of npm `11.19.1`
+ * (`@npmcli/config` `10.12.0`, `@npmcli/run-script` `10.0.4`), and
+ * confirmed, together with `NPM_SCRIPT_ENV_ADDED`, by the Phase 1 fixture
+ * test that runs the installed npm (`npm-fixture.test.ts`): on macOS with
+ * Node v24.22.3; Linux is pending. A different npm version needs the review
+ * repeated.
  *
  * It is deliberately a separate value from the direct npm environment built
  * below: these names are never put into a direct child environment.
  * - `names`: exact variable names;
  * - `prefixes`: name prefixes npm expands from `package.json` fields.
- * Not listed:
- * - the `npm_config_*` values npm re-exports for settings that differ from
- *   its defaults; with every configuration layer fixed, those are the
- *   direct npm constants (part 1), plus the npm-path names listed here;
- * - `EDITOR` and `NODE_OPTIONS`, which npm sets only when the `editor` or
- *   `node-options` setting is configured, and neither is.
+ * Not listed here: the further names in `NPM_SCRIPT_ENV_ADDED`, and
+ * `NODE_OPTIONS`, which npm sets only when the `node-options` setting is
+ * configured, and it is not.
  */
 export const NPM_SCRIPT_ENV = Object.freeze({
   names: Object.freeze([
@@ -122,6 +120,46 @@ export const NPM_SCRIPT_ENV = Object.freeze({
     'npm_package_config_',
     'npm_package_bin_',
   ] as const),
+});
+
+/**
+ * Names a script environment also holds beyond `NPM_SCRIPT_ENV` (section 6,
+ * parts 2 and 4, clarification of 2026-12-01), kept apart by source and,
+ * where it depends on the platform, by `process.platform` value. Observed by
+ * the Phase 1 fixture test with npm `11.19.1` on macOS and Ubuntu CI. Like `NPM_SCRIPT_ENV`, these names never enter a direct
+ * child environment, and any name in none of the lists fails the fixture.
+ * - `npmConfig` (npm, part 2): settings npm re-exports although no layer
+ *   sets them: `allow_scripts` and `noproxy` (empty), `init_module` (in the
+ *   per-run npm home), `prefix` (npm's own prefix) and `user_agent` (npm,
+ *   Node, platform and architecture).
+ * - `npm` (npm, part 2): `EDITOR`, npm's `editor` default, exported even
+ *   when no layer sets it (`vi` when `EDITOR` and `VISUAL` are unset).
+ * - `shell` (the shell npm runs each script with, part 4): on macOS `PWD`
+ *   (the package directory), `SHLVL` (1, and 2 in a nested `npm run`) and
+ *   `_` (the program the shell last ran: `<run>/bin/npm/node`).
+ * - `platform` (the operating system, part 4): on macOS
+ *   `__CF_USER_TEXT_ENCODING`, which CoreFoundation adds to every process
+ *   (`0x<uid>:0x<script>:0x<region>`).
+ */
+export const NPM_SCRIPT_ENV_ADDED = Object.freeze({
+  npmConfig: Object.freeze([
+    'npm_config_allow_scripts',
+    'npm_config_init_module',
+    'npm_config_noproxy',
+    'npm_config_prefix',
+    'npm_config_user_agent',
+  ] as const),
+  npm: Object.freeze(['EDITOR'] as const),
+  shell: Object.freeze({
+    darwin: Object.freeze(['PWD', 'SHLVL', '_'] as const),
+    linux: Object.freeze(['PWD'] as const),
+  }),
+  platform: Object.freeze({
+    darwin: Object.freeze(['__CF_USER_TEXT_ENCODING'] as const),
+    linux: Object.freeze([] as const),
+  }),
+  /** Whether a platform's `shell` and `platform` lists were observed exactly. */
+  observed: Object.freeze({ darwin: true, linux: true }),
 });
 
 export type ChildEnvironment = Readonly<Record<string, string>>;

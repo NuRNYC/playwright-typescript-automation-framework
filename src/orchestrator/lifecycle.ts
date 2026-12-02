@@ -30,6 +30,10 @@
  * - `budget_paused`: any active state -> paused_for_human.
  * - `process_died`: any active state -> interrupted.
  * - `abort`: any active state, or interrupted -> cancelled.
+ * - `run_blocked` with a `BLOCK_REASONS` reason: any active state -> blocked.
+ *   A writer, tool, npm or baseline check outside verification fails closed
+ *   here (ADR-0014 sections 6 and 9). Only run-record event schema version 3
+ *   records it; versions 1 and 2 keep their wire types unchanged.
  *
  * So a `risk: high` run waits for an event naming the exact round before
  * round 0 and before every repair, and a `risk: normal` run never enters
@@ -90,6 +94,21 @@ export type ViolationReason = (typeof VIOLATION_REASONS)[number];
 export const PAUSE_REASONS = Object.freeze(['budget_insufficient', 'cost_not_estimable'] as const);
 export type PauseReason = (typeof PAUSE_REASONS)[number];
 
+/**
+ * Why `run_blocked` blocks a run from any active state: the section 9
+ * violations, a possible active writer (section 9), a tool that fails
+ * validation and the three npm preflight checks (section 6).
+ */
+export const BLOCK_REASONS = Object.freeze([
+  ...VIOLATION_REASONS,
+  'writer_may_be_active',
+  'tool_path_not_approved',
+  'npm_builtin_config_present',
+  'project_npmrc_present',
+  'npm_ancestor_bin_present',
+] as const);
+export type BlockReason = (typeof BLOCK_REASONS)[number];
+
 export type RunEvent =
   | { readonly type: 'plan_ready' }
   | { readonly type: 'plan_approved' }
@@ -103,7 +122,8 @@ export type RunEvent =
   | { readonly type: 'inputs_changed' }
   | { readonly type: 'budget_paused'; readonly reason: PauseReason }
   | { readonly type: 'process_died' }
-  | { readonly type: 'abort' };
+  | { readonly type: 'abort' }
+  | { readonly type: 'run_blocked'; readonly reason: BlockReason };
 export type RunEventType = RunEvent['type'];
 
 export const RUN_EVENT_TYPES = Object.freeze([
@@ -120,6 +140,7 @@ export const RUN_EVENT_TYPES = Object.freeze([
   'budget_paused',
   'process_died',
   'abort',
+  'run_blocked',
 ] as const satisfies readonly RunEventType[]);
 
 /** Why `transition` refuses, in the order the checks run. */
@@ -231,6 +252,8 @@ export function transition(position: RunPosition, event: RunEvent): TransitionRe
       return ACTIVE_STATES.has(state) || state === 'interrupted'
         ? to('cancelled')
         : refuse('illegal_transition');
+    case 'run_blocked':
+      return ACTIVE_STATES.has(state) ? to('blocked') : refuse('illegal_transition');
   }
 }
 
@@ -317,6 +340,10 @@ function readEvent(value: unknown): RunEvent | undefined {
     case 'budget_paused': {
       const { reason } = value;
       return isOneOf(PAUSE_REASONS, reason) ? Object.freeze({ type, reason }) : undefined;
+    }
+    case 'run_blocked': {
+      const { reason } = value;
+      return isOneOf(BLOCK_REASONS, reason) ? Object.freeze({ type, reason }) : undefined;
     }
     default:
       return Object.freeze({ type });
